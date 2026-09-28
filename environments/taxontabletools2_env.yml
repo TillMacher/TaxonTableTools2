@@ -1,0 +1,19 @@
+# TaxonTableTools2 environment – works on macOS (Apple Silicon & Intel) and Windows 10/11
+#
+# Only Python and pip come from conda; everything else is installed as pip wheels.
+# System libraries (libedit, libgcc, openblas, hdf5, GDAL, …) are bundled inside
+# those wheels, so nothing platform-specific has to be listed here.
+#
+# Install:   conda env create -f taxontabletools2_env.yml
+# Start:     conda activate TTT
+#            taxontabletools2
+# Update:    conda activate TTT
+#            python -m pip install --upgrade taxontabletools2
+name: TTT
+channels:
+  - conda-forge
+dependencies:
+  - python=3.13
+  - pip
+  - pip:
+      - taxontabletools2>=2.4.0
