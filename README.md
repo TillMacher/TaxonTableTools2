@@ -45,8 +45,7 @@ environment.
 
 3.  Download the TTT Environment File
 
-* [Windows](https://github.com/TillMacher/TaxonTableTools2/blob/main/environments/taxontabletools2_env_windows_aarch64.yml)
-* [macOS](https://github.com/TillMacher/TaxonTableTools2/blob/main/environments/taxontabletools2_env_macos_aarch64.yml)
+* [Mac & Windows](https://github.com/TillMacher/TaxonTableTools2/blob/main/environments/taxontabletools2_env.yml)
 
 4.  Create the TTT Environment (remember to adjust the PATH to match your local file!)
    ```sh
