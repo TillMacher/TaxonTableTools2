@@ -48,6 +48,13 @@ from shapely.geometry.polygon import orient
 from itertools import product
 import shapely.wkt as wkt
 from pygbif import maps
+import warnings
+import tables
+
+########################################################################################################################
+## supress table warning (for now)
+warnings.filterwarnings("ignore", category=tables.NaturalNameWarning)
+warnings.filterwarnings("ignore", category=pd.errors.PerformanceWarning)
 
 ########################################################################################################################
 ## session state cheat sheet
@@ -77,7 +84,7 @@ from pygbif import maps
 # TTT_colorscale
 
 if 'test' == 'pass':
-    table_display_name = Path('/Users/tillmacher/Desktop/TTT_projects/AA_test/TaXon_tables/River_mulde_fish_eDNA_2019_merged_NCsub_fish.xlsx')
+    table_display_name = Path('/Users/tillmacher/Desktop/TTT_projects/AA_test/TaXon_tables/LL_fwh_taxon_table_NCsub_cons_invertebrates_merged_perlodes.xlsx')
     df_taxon_table = pd.read_excel(table_display_name).fillna('')
     seq_loc = df_taxon_table.columns.tolist().index('Seq')
     hash_loc = df_taxon_table.columns.tolist().index('Hash')
@@ -91,6 +98,7 @@ if 'test' == 'pass':
     df_metadata_table = pd.read_excel(table_display_name, sheet_name='Metadata Table').fillna('')
     df_samples = df_metadata_table['Samples'].values.tolist()
     selected_metadata = 'Season'
+
 
 def default_data_handling(): # just for copying
     # Handle Metadata
@@ -142,6 +150,12 @@ pio.templates["TaxonTableTools"] = TaxonTableTools
 
 ########################################################################################################################
 # help text
+format_help_text = (
+    "Excel files (.xlsx) are easy to inspect and edit manually, but can be slow to import, "
+    "especially for large taxon tables. The HDF5 format (.h5) loads much faster and is "
+    "recommended for large datasets, but it is not intended for manual editing."
+)
+
 help_alphadiv = """
                 ### Evenness
                 **Evenness** describes how evenly reads (or individuals) are distributed among taxa in a sample.
@@ -192,10 +206,10 @@ def check_package_update(packages):
     for pkg in packages:
         installed_version = importlib.metadata.version(pkg)
         checker = UpdateChecker()
-        result = checker.check(pkg, installed_version)
+        result = checker.check(package_name=pkg, package_version=installed_version)
         if result:
-            st.sidebar.info(result)
-            st.sidebar.info(f'$ pip install --upgrade {pkg}')
+            print(f'\n{result}\n$ pip install --upgrade {pkg}\n')
+            st.sidebar.info(f'{result}\n\n$ pip install --upgrade {pkg}')
 
 def get_package_versions(pkg):
     try:
@@ -228,11 +242,17 @@ def open_file(path: Path):
     else:
         subprocess.run(["xdg-open", path])
 
-def export_taxon_table(table_display_name, df_taxon_table, df_metadata_table, suffix):
+def export_taxon_table(table_display_name, df_taxon_table, df_metadata_table, suffix, format='.xlsx'):
 
     ## collect remaining samples and filter metadata_df
     seq_loc = df_taxon_table.columns.tolist().index('Seq')
     samples = df_taxon_table.columns.tolist()[seq_loc+1::]
+
+    # Fix mixed cols
+    mixed_cols = [col for col in df_taxon_table.columns if df_taxon_table[col].apply(type).nunique() > 1]
+    df_taxon_table[mixed_cols] = df_taxon_table[mixed_cols].astype(str)
+    mixed_cols = [col for col in df_metadata_table.columns if df_metadata_table[col].apply(type).nunique() > 1]
+    df_metadata_table[mixed_cols] = df_metadata_table[mixed_cols].astype(str)
 
     ## Calculate the number of empty OTUs
     empty_otus_count = (~(df_taxon_table[samples] != 0).any(axis=1)).sum()
@@ -242,21 +262,26 @@ def export_taxon_table(table_display_name, df_taxon_table, df_metadata_table, su
     df_taxon_table = df_taxon_table[mask]
 
     if empty_otus_count != 0:
-        st.warning(f'Warning: Removed {empty_otus_count} IDs where all samples were empty (zero reads).')
+        st.warning(f'Warning: Removed {empty_otus_count} {st.session_state["TTT_hash"]} where all samples were empty (zero reads).')
 
     ## create a new file name
     if suffix == '':
-        output_xlsx = table_display_name
+        output_xlsx = table_display_name.parent / Path(f'{Path(table_display_name).stem}.xlsx')
     else:
-        output_xlsx = Path(str(Path(table_display_name)).replace('.xlsx', f'_{suffix}.xlsx'))
+        output_xlsx = table_display_name.parent / Path(f'{Path(table_display_name).stem}_{suffix}.xlsx')
 
     ## sort taxon table
     df_taxon_table = df_taxon_table.sort_values(by=['Phylum', 'Class', 'Order', 'Family', 'Genus', 'Species', 'Similarity'])
 
     ## export the dataframe
-    with pd.ExcelWriter(output_xlsx) as writer:
-        df_taxon_table.to_excel(writer, sheet_name='Taxon Table', index=False)
-        df_metadata_table.to_excel(writer, sheet_name='Metadata Table', index=False)
+    if st.session_state['TTT_tableformat'] == '.h5':
+        output_h5 = str(output_xlsx.with_suffix('.h5'))
+        df_taxon_table.to_hdf(output_h5, key='Taxon Table')
+        df_metadata_table.to_hdf(output_h5, key='Metadata Table')
+    else:
+        with pd.ExcelWriter(output_xlsx) as writer:
+            df_taxon_table.to_excel(writer, sheet_name='Taxon Table', index=False)
+            df_metadata_table.to_excel(writer, sheet_name='Metadata Table', index=False)
 
 def export_plot(folder_name, suffix, fig, lib):
 
@@ -471,7 +496,7 @@ def create_taxon_table():
 
     # taxonomy table
     if st.session_state['taxonomy_table_import_format'] == 'APSCALE':
-        expected_columns = ["unique ID", "Kingdom", "Phylum", "Class", "Order", "Family", "Genus", "Species", "Similarity", "Evalue", "Flag", "Ambiguous taxa", "Status"]
+        expected_columns = ["unique ID", "Kingdom", "Phylum", "Class", "Order", "Family", "Genus", "Species", "Similarity", "E-value", "Flag", "Ambiguous taxa", "Status"]
 
         for col in expected_columns:
             if col not in taxonomy_table_df.columns:
@@ -504,14 +529,22 @@ def create_taxon_table():
         samples = merged_df.columns.tolist()[seq_loc:]
         metadata_df = pd.DataFrame([[i] + i.split('_') for i in samples])
         metadata_df.rename(columns={0: "Samples"}, inplace=True)
+        metadata_df.insert(loc=1, column="Date", value="")
+        metadata_df.insert(loc=1, column="Longitude", value="")
+        metadata_df.insert(loc=1, column="Latitude", value="")
 
-        # Save table to a single Excel file
-        to_excel_path = st.session_state['active_project_path'] / 'TaXon_tables' / str(
-            st.session_state['taxon_table_creation_name'] + '_taxon_table.xlsx')
-        with pd.ExcelWriter(to_excel_path, engine="openpyxl") as writer:
-            merged_df.to_excel(writer, sheet_name="Taxon Table", index=False)
-            metadata_df.to_excel(writer, sheet_name="Metadata Table", index=False)
-        st.success(f'Saved Taxon Table as: {to_excel_path}')
+        # Write table
+        if st.session_state['taxon_table_export_format'] == '.h5':
+            to_h5_path = st.session_state['active_project_path'] / 'TaXon_tables' / str(st.session_state['taxon_table_creation_name'] + '_taxon_table.h5')
+            merged_df.to_hdf(to_h5_path, key='Taxon Table')
+            metadata_df.to_hdf(to_h5_path, key='Metadata Table')
+            st.success(f'Saved Taxon Table as: {to_h5_path}')
+        else:
+            to_excel_path = st.session_state['active_project_path'] / 'TaXon_tables' / str(st.session_state['taxon_table_creation_name'] + '_taxon_table.xlsx')
+            with pd.ExcelWriter(to_excel_path, engine="openpyxl") as writer:
+                merged_df.to_excel(writer, sheet_name="Taxon Table", index=False)
+                metadata_df.to_excel(writer, sheet_name="Metadata Table", index=False)
+            st.success(f'Saved Taxon Table as: {to_excel_path}')
 
     else:
         expected_columns = ["id", "phylum", "class", "order", "family", "genus", "species", "pct_identity", "status", "records", "records_ratio", "selected_level", "BIN", "flags"]
@@ -553,14 +586,22 @@ def create_taxon_table():
         samples = merged_df.columns.tolist()[merged_df.columns.tolist().index('Seq') + 1:]
         metadata_df = pd.DataFrame([[i] + i.split('_') for i in samples])
         metadata_df.rename(columns={0: "Samples"}, inplace=True)
+        metadata_df.insert(loc=1, column="Date", value="")
+        metadata_df.insert(loc=1, column="Longitude", value="")
+        metadata_df.insert(loc=1, column="Latitude", value="")
 
-        # Save table to a single Excel file
-        to_excel_path = st.session_state['active_project_path'] / 'TaXon_tables' / str(
-            st.session_state['taxon_table_creation_name'] + '_taxon_table.xlsx')
-        with pd.ExcelWriter(to_excel_path, engine="openpyxl") as writer:
-            merged_df.to_excel(writer, sheet_name="Taxon Table", index=False)
-            metadata_df.to_excel(writer, sheet_name="Metadata Table", index=False)
-        st.success(f'Saved Taxon Table as: {to_excel_path}')
+        # Write table
+        if st.session_state['taxon_table_export_format'] == '.h5':
+            to_h5_path = st.session_state['active_project_path'] / 'TaXon_tables' / str(st.session_state['taxon_table_creation_name'] + '_taxon_table.h5')
+            merged_df.to_hdf(to_h5_path, key='Taxon Table')
+            metadata_df.to_hdf(to_h5_path, key='Metadata Table')
+            st.success(f'Saved Taxon Table as: {to_h5_path}')
+        else:
+            to_excel_path = st.session_state['active_project_path'] / 'TaXon_tables' / str(st.session_state['taxon_table_creation_name'] + '_taxon_table.xlsx')
+            with pd.ExcelWriter(to_excel_path, engine="openpyxl") as writer:
+                merged_df.to_excel(writer, sheet_name="Taxon Table", index=False)
+                metadata_df.to_excel(writer, sheet_name="Metadata Table", index=False)
+            st.success(f'Saved Taxon Table as: {to_excel_path}')
 
 ########################################################################################################################
 # Tutorial
@@ -920,7 +961,8 @@ def replicate_merging():
         table_display_name,
         df_taxon_table,
         df_metadata_table,
-        "merged"
+        "merged",
+        st.session_state['TTT_tableformat']
     )
 
     st.success(
@@ -972,10 +1014,92 @@ def NC_subtraction():
         table_display_name,
         df_taxon_table,
         df_metadata_table,
-        suffix
+        suffix, st.session_state['TTT_tableformat']
     )
 
     st.success(f'Negative controls were subtracted and a new table was saved to "{str(table_display_name.name).replace(".xlsx", "_NCsub.xlsx")}"')
+
+def before_after_comparison():
+    import pandas as pd
+    import plotly.graph_objs as go
+    from plotly.subplots import make_subplots
+    import numpy as np
+
+    df1 = pd.read_excel('/Users/tillmacher/Desktop/TTT_projects/AA_test/est/Lippe_eRNA_tele02_taxon_table.xlsx').fillna('')
+    df2 = pd.read_excel('/Users/tillmacher/Desktop/TTT_projects/AA_test/est/Lippe_eRNA_tele02_taxon_table_cons.xlsx').fillna('')
+
+    seq_loc = df1.columns.get_loc('seq')
+    df_samples = df1.columns.tolist()[seq_loc+1:]
+    clean_samples = sorted({s.rsplit('_', 1)[0] for s in df_samples})
+
+    fig = make_subplots(cols=2, rows=3, shared_xaxes=True, subplot_titles=['A)', 'B)', 'C)', 'D)', 'E)', 'F)'])
+
+    ####################################################################################################################
+    # Reads
+    y1_values, y2_values = [], []
+    replicate_suffixes = ['A', 'B']
+    for sample in clean_samples:
+        sample_replicates = [f'{sample}_{i}' for i in replicate_suffixes]
+        y1 = df1[sample_replicates].sum(axis=0).sum()
+        y2 = df2[sample].sum()
+        y1_values.append(y1)
+        y2_values.append(y2)
+    fig.add_trace(go.Box(y=y1_values, name='0', boxpoints='all'), row=1, col=1)
+    fig.add_trace(go.Box(y=y2_values, name='1', boxpoints='all'), row=1, col=1)
+    d_values = {sample:i - j for sample,i, j in zip(clean_samples, y1_values, y2_values)}
+    d_values = dict(sorted(d_values.items(), key=lambda item: item[1]))
+    d_avg = np.mean(list(d_values.values()))
+    fig.add_trace(go.Bar(y=list(d_values.values()), x=clean_samples), row=1, col=2)
+    fig.add_hline(y=d_avg, line_width=3, fillcolor='grey', row=1, col=2)
+    fig.add_annotation(x=0.4, y=0.8, xref="x2 domain", yref="y2 domain", xanchor="right", yanchor="top", text=f"⌀ {d_avg:.2f} discarded reads", showarrow=False)
+    fig.update_yaxes(title='Reads', row=1, col=1)
+
+    ####################################################################################################################
+    # ESVs
+    y1_values, y2_values = [], []
+    replicate_suffixes = ['A', 'B']
+    for sample in clean_samples:
+        sample_replicates = [f'{sample}_{i}' for i in replicate_suffixes]
+        y1 = (df1[sample_replicates].sum(axis=1) != 0).sum()
+        y2 = (df2[sample] != 0).sum()
+        y1_values.append(y1)
+        y2_values.append(y2)
+    fig.add_trace(go.Box(y=y1_values, name='0', boxpoints='all'), row=2, col=1)
+    fig.add_trace(go.Box(y=y2_values, name='1', boxpoints='all'), row=2, col=1)
+    d_values = {sample:i - j for sample,i, j in zip(clean_samples, y1_values, y2_values)}
+    d_values = dict(sorted(d_values.items(), key=lambda item: item[1]))
+    d_avg = np.mean(list(d_values.values()))
+    fig.add_trace(go.Bar(y=list(d_values.values()), x=clean_samples), row=2, col=2)
+    fig.add_hline(y=d_avg, line_width=3, fillcolor='grey', row=2, col=2)
+    fig.add_annotation(x=0.4, y=0.8, xref="x4 domain", yref="y4 domain", xanchor="right", yanchor="top", text=f"⌀ {d_avg:.2f} discarded ESVs", showarrow=False)
+    fig.update_yaxes(title='ESVs', row=2, col=1)
+
+    ####################################################################################################################
+    # Species
+    y1_values, y2_values = [], []
+    df1_species = df1[df1['Species'] != '']
+    df2_species = df2[df2['Species'] != '']
+    replicate_suffixes = ['A', 'B']
+    for sample in clean_samples:
+        sample_replicates = [f'{sample}_{i}' for i in replicate_suffixes]
+        y1 = df1_species[df1_species[sample_replicates].sum(axis=1) != 0]['Species'].nunique()
+        y2 = df2_species[df2_species[sample] != 0]['Species'].nunique()
+        y1_values.append(y1)
+        y2_values.append(y2)
+    fig.add_trace(go.Box(y=y1_values, name='0', boxpoints='all'), row=3, col=1)
+    fig.add_trace(go.Box(y=y2_values, name='1', boxpoints='all'), row=3, col=1)
+    d_values = {sample:i - j for sample,i, j in zip(clean_samples, y1_values, y2_values)}
+    d_values = dict(sorted(d_values.items(), key=lambda item: item[1]))
+    d_avg = np.mean(list(d_values.values()))
+    fig.add_trace(go.Bar(y=list(d_values.values()), x=clean_samples), row=3, col=2)
+    fig.add_hline(y=d_avg, line_width=3, fillcolor='grey', row=3, col=2)
+    fig.add_annotation(x=0.4, y=0.8, xref="x6 domain", yref="y6 domain", xanchor="right", yanchor="top", text=f"⌀ {d_avg:.2f} discarded species", showarrow=False)
+    fig.update_yaxes(title='Species', row=3, col=1)
+
+    fig.update_xaxes(dtick='linear')
+    fig.update_yaxes(rangemode='tozero')
+    fig.update_layout(template='simple_white', showlegend=False)
+    fig.show()
 
 def read_based_filter():
     table_display_name = st.session_state['table_display_name']
@@ -1008,7 +1132,7 @@ def read_based_filter():
         table_display_name,
         df_taxon_table,
         st.session_state['df_metadata_table'],
-        suffix
+        suffix, st.session_state['TTT_tableformat']
     )
 
     st.success(f'Table was filtered according to read thresholds and a new table was saved to "{str(table_display_name.name).replace(".xlsx", "_readfilter.xlsx")}"')
@@ -1047,7 +1171,7 @@ def read_based_normalisation():
         table_display_name,
         df,
         df_metadata_table,
-        suffix
+        suffix, st.session_state['TTT_tableformat']
     )
 
     st.success(f"Table was normalized (subsample size = {sub_sample_size}) and saved to '{str(table_display_name.name).replace('.xlsx', '_norm.xlsx')}'")
@@ -1078,7 +1202,7 @@ def taxonomic_filter():
         table_display_name,
         df_filtered,
         st.session_state['df_metadata_table'],
-        taxon_filter_suffix
+        taxon_filter_suffix, st.session_state['TTT_tableformat']
     )
 
     st.success(f'Table was filtered according to the selected taxa and a new table was saved to "{str(table_display_name.name).replace(".xlsx", f"_{taxon_filter_suffix}.xlsx")}"')
@@ -1118,10 +1242,34 @@ def sample_filter():
         table_display_name,
         df_filtered,
         df_metadata_table,
-        sample_filter_suffix
+        sample_filter_suffix, st.session_state['TTT_tableformat']
     )
 
     st.success(f'Table was filtered according to the selected samples and a new table was saved to "{str(table_display_name.name).replace(".xlsx", f"_{sample_filter_suffix}.xlsx")}"')
+
+def empty_sample_remove():
+    table_display_name = st.session_state['table_display_name']
+    df_taxon_table = st.session_state['df_taxon_table'].copy()
+    df_metadata_table = st.session_state['df_metadata_table'].copy()
+    df_samples = st.session_state['df_samples']
+    lc_threshold = st.session_state['lc_threshold']
+
+    remove_samples = []
+    for sample in df_samples:
+        reads_total = df_taxon_table[sample].sum()
+        if reads_total <= lc_threshold:
+            remove_samples.append(sample)
+
+    if remove_samples == []:
+        st.info('No Samples to Remove!')
+        return
+    else:
+        out_df1 = df_taxon_table.copy()
+        out_df1 = out_df1.drop(columns=remove_samples)
+        out_df2 = df_metadata_table.copy()
+        out_df2 = out_df2[~out_df2['Samples'].isin(remove_samples)]
+        export_taxon_table(table_display_name, out_df1, out_df2, f'min_{lc_threshold}', st.session_state['TTT_tableformat'])
+        st.success(f'Removed {len(remove_samples)} sample(s)!')
 
 def trait_filter():
     table_display_name = st.session_state['table_display_name']
@@ -1158,7 +1306,7 @@ def trait_filter():
         table_display_name,
         df_filtered,
         st.session_state['df_metadata_table'],
-        trait_filter_suffix
+        trait_filter_suffix, st.session_state['TTT_tableformat']
     )
 
     st.success(f'Table was filtered according to the selected traits and a new table was saved to "{str(table_display_name.name).replace(".xlsx", f"_{trait_filter_suffix}.xlsx")}"')
@@ -1327,7 +1475,7 @@ def merge_taxon_tables():
     export_metadata_table_df['ESV merge'] = ['Original'] * len(df1_metadata_table) + ['Added'] * len(df2_metadata_table)
 
     ## export df
-    export_taxon_table(table_display_name, merged_taxon_table_df, export_metadata_table_df, table_merge_suffix)
+    export_taxon_table(table_display_name, merged_taxon_table_df, export_metadata_table_df, table_merge_suffix, st.session_state['TTT_tableformat'])
 
     st.success(f'Tables were successfully merged!')
 
@@ -1423,7 +1571,7 @@ def add_traits_from_file():
         table_display_name,
         df_merged,
         st.session_state['df_metadata_table'],
-        ''
+        '', st.session_state['TTT_tableformat']
     )
     st.session_state['df_taxon_table'] = df_merged.copy()
     st.success(f'Traits were added and the original table was updated!')
@@ -1443,7 +1591,7 @@ def sort_samples():
         table_display_name,
         df_sorted,
         st.session_state['df_metadata_table'],
-        ''
+        '', st.session_state['TTT_tableformat']
     )
     st.session_state['df_taxon_table'] = df_sorted.copy()
     st.success(f'Samples were sorted and the original table was updated!')
@@ -1453,18 +1601,18 @@ def sample_rename():
     df_taxon_table = st.session_state['df_taxon_table'].copy()
     df_metadata_table = st.session_state['df_metadata_table'].copy()
     sample_rename_metadata = st.session_state['sample_rename_metadata']
-    rename_dict = {i: j for i, j in df_metadata_table[['Sample', sample_rename_metadata]].values.tolist()}
+    rename_dict = {i: j for i, j in df_metadata_table[['Samples', sample_rename_metadata]].values.tolist()}
 
     df_taxon_table = df_taxon_table.rename(columns=rename_dict)
     df_metadata_table['Old Sample Names'] = list(rename_dict.keys())
-    df_metadata_table['Sample'] = list(rename_dict.values())
+    df_metadata_table['Samples'] = list(rename_dict.values())
 
     # Export
     export_taxon_table(
         table_display_name,
         df_taxon_table,
         df_metadata_table,
-        ''
+        '', st.session_state['TTT_tableformat']
     )
     st.session_state['df_taxon_table'] = df_taxon_table.copy()
     st.session_state['df_metadata_table'] = df_metadata_table.copy()
@@ -2314,11 +2462,21 @@ def pycircos_plot():
             track.text(sector.name, size=9)
         track.axis(fc=color, ec="black", alpha=0.5)
 
-    fig = circos.plotfig(figsize=(8, 8))
+    w = st.session_state['TTT_height'] / 100
+    h = width=st.session_state['TTT_width'] / 100
+    fig = circos.plotfig(figsize=(h, w))
     st.pyplot(fig)
 
     # Export
     export_plot("Alpha_diversity", f"{name}_circos_{fig_taxon0}_{fig_taxon1}_{fig_taxon2}", fig, "matplot")
+
+    # Export to multiple sheets
+    active_project_path = st.session_state['active_project_path']
+    export_file = active_project_path / "Alpha_diversity" / f"{name}_circos_{fig_taxon0}_{fig_taxon1}_{fig_taxon2}.xlsx"
+    with pd.ExcelWriter(export_file, engine="xlsxwriter") as writer:
+        for key, values in res.items():
+            df = pd.DataFrame(values)
+            df.to_excel(writer, sheet_name=key, index=False)
 
 ########################################################################################################################
 # Beta Diversity
@@ -2874,7 +3032,6 @@ def haplotype_distribution():
     res_df = pd.DataFrame(output_lst, columns=['Taxon'] + df_samples)
     export_table("Haplotypes", f'{name}_{haplotype_level}_{haplotype_mode}', res_df, "xlsx")
 
-
 ########################################################################################################################
 # Time Series
 def time_series_richness():
@@ -3124,7 +3281,7 @@ def gbif_accession():
     df_taxon_table.insert(loc=similarity_loc, column='GBIF', value=OTU_gbif_link)
 
     ## export table
-    export_taxon_table(table_display_name, df_taxon_table, df_metadata_table, '')
+    export_taxon_table(table_display_name, df_taxon_table, df_metadata_table, '', st.session_state['TTT_tableformat'])
     st.session_state['df_taxon_table'] = df_taxon_table.copy()
     st.success('GBIF Data was implemented!')
 
@@ -3193,11 +3350,6 @@ def gbif_taxonomy_validation():
 
 def gbif_occurrence_download():
     df_taxon_table = st.session_state['df_taxon_table'].copy()
-
-    username = 'till_macher'
-    password = 'ZN_kw7@!gBsABNn'
-    email = 'macher@uni-trier.de'
-
     occ.download_get(key='0024088-260226173443078')
 
     active_project_path = st.session_state['active_project_path']
@@ -3225,6 +3377,68 @@ def gbif_occurrence_download():
 
     with open(specieskey_json, "w") as f:
         json.dump(records_dict, f)
+
+def convert_gbif_to_TTT(gbif_df, gbif_table_name, sample_def):
+    # Define
+    RELEVANT_COLUMNS = ['kingdom', 'phylum', 'class', 'order', 'family', 'genus', 'species', 'countryCode', 'locality', 'eventDate', 'day', 'month', 'year', 'individualCount']
+    int_col = ['day', 'month', 'year', 'individualCount']
+    taxon_col = ['kingdom', 'phylum', 'class', 'order', 'family', 'genus', 'species']
+    sum_col = 'individualCount'
+    # Construct new df
+    sub_df = gbif_df[RELEVANT_COLUMNS].copy()
+    sub_df['individualCount'] = pd.to_numeric(sub_df['individualCount'], errors='coerce').fillna(1)
+    # select cols to merge on
+    if sample_def == 'countryCode':
+        merge_cols = ['countryCode']
+    if sample_def == 'locality':
+        merge_cols = ['locality']
+    if sample_def == 'locality+eventDate':
+        merge_cols = ['locality', 'eventDate']
+    if sample_def == 'locality+month':
+        merge_cols = ['locality', 'month']
+    if sample_def == 'locality+year':
+        merge_cols = ['locality', 'year']
+    if sample_def == 'year':
+        merge_cols = ['year']
+    if sample_def == 'month':
+        merge_cols = ['month']
+
+    def table_group(df, merge_cols, sample_def='s_', taxon_col=['kingdom', 'phylum', 'class', 'order', 'family', 'genus', 'species'], sum_col='individualCount'):
+        # Build the sample name by joining the merge_cols values
+        df = df.copy()
+        df['sample'] = f'{sample_def}_' + df[merge_cols].astype(str).agg('_'.join, axis=1)
+        df = df[df['sample'] != f'{sample_def}_']
+        # Make sure counts are numeric, treating missing/blank as 1 individual
+        df[sum_col] = pd.to_numeric(df[sum_col], errors='coerce').fillna(1)
+        # Sum individuals per unique taxon per sample
+        grouped = df.groupby(taxon_col + ['sample'], dropna=False)[sum_col].sum().reset_index()
+        # Pivot to a taxon-by-sample table
+        wide = grouped.pivot_table(index=taxon_col, columns='sample', values=sum_col, fill_value=0)
+        wide = wide.reset_index()
+        wide.columns.name = None
+        samples = df['sample'].unique().tolist()
+        return wide, samples
+
+    grouped_df, samples = table_group(sub_df, merge_cols, sample_def, taxon_col, sum_col)
+    # construct Taxon Table
+    species_key_dict = {sp: str(gbif_df.loc[gbif_df['species'] == sp, 'speciesKey'].iloc[0]) for sp in grouped_df['species'].unique()}
+    grouped_df['Hash'] = grouped_df['species'].map(species_key_dict)
+    grouped_df['Seq'] = 'GBIF'
+    grouped_df['Similarity'] = 100
+    taxon_table_df = grouped_df[['Hash'] + taxon_col + ['Similarity', 'Seq'] + samples].copy()
+    taxon_table_df = taxon_table_df.rename(columns={col: col.capitalize() for col in taxon_col})
+    metadata_df = pd.DataFrame(sorted(samples), columns=['Samples'])
+    metadata_df['Placeholder'] = sorted(samples)
+
+    if len(samples) >= 16000:
+        st.error('Too many individual samples! Please select a different sample format.')
+        return
+
+    output_xlsx = st.session_state['table_display_name'].parent / f'GBIF_{sample_def}_{gbif_table_name}.xlsx'
+    with pd.ExcelWriter(output_xlsx) as writer:
+        taxon_table_df.to_excel(writer, sheet_name='Taxon Table', index=False)
+        metadata_df.to_excel(writer, sheet_name='Metadata Table', index=False)
+    st.success(f'Converted GBIF occurrences to "{output_xlsx.name}".')
 
 ########################################################################################################################
 # Map Modules
@@ -3520,47 +3734,57 @@ def taxon_distribution_map():
 ########################################################################################################################
 # ESC calculation
 
-def convert_to_perlodes(path_to_outdirs, taxon_table_xlsx, taxon_table_df, samples, metadata_df, traits_df, tool_settings):
+def convert_to_perlodes():
     # Make copies of input dataframes to prevent altering the originals
-    taxon_table_df = taxon_table_df.copy()
-    metadata_df = metadata_df.copy()
-    river_types_dict = {i:j for i,j in metadata_df[['Sample', 'Perlodes_river_type']].values.tolist()}
-    taxa_list_dict = {i:j for i,j in metadata_df[['Sample', 'Perlodes_taxa_list']].values.tolist()}
-    usage_dict = {i:j for i,j in metadata_df[['Sample', 'Perlodes_usage']].values.tolist()}
+    table_display_name = st.session_state['table_display_name'].stem
+    df_taxon_table = st.session_state['df_taxon_table'].copy()
+    df_metadata_table = st.session_state['df_metadata_table'].copy()
+    df_samples = st.session_state['df_samples'].copy()
+    table_display_name = st.session_state['table_display_name']
+    df_taxon_cols = st.session_state['df_taxon_cols']
+    perlodes_measure = st.session_state['perlodes_measure']
 
-    # Ensure all samples have metadata in all three categories
-    samples = [
-        i for i in samples
-        if i in river_types_dict and pd.notna(river_types_dict[i]) and
-           i in taxa_list_dict and pd.notna(taxa_list_dict[i]) and
-           i in usage_dict and pd.notna(usage_dict[i])
-            ]
+    # Check if all required columns are present in the table:
+    perlodes_cols = {
+        "Perlodes_river_type": "",
+        "Perlodes_taxa_list": "original",
+        "Perlodes_usage": "keine"}
 
-    if len(samples) == 0:
-        st.warning('Please fill out the required metadata for at least one sample!')
+    available_metadata = df_metadata_table.columns.tolist()
+    if not all(col in available_metadata for col in perlodes_cols.keys()):
+        st.warning('Could not find all required PERLODES columns in the Metadata Table.')
+        for col, values in perlodes_cols.items():
+            df_metadata_table[col] = values
+        export_taxon_table(table_display_name, df_taxon_table, df_metadata_table, '', st.session_state['TTT_tableformat'])
+        st.info('You table was updated - please fill out and reload you Taxon Table.')
+        open_file(table_display_name)
         return
 
     # Extract relevant settings from the tool settings
-    presence_absence = tool_settings['presence_absence']
-    taxon_table_taxonomy = taxon_table_df.columns.tolist()[1:7]
-
     all_reads = []
-    for sample in samples:
-        total_reads = taxon_table_df[sample].sum()
+    for sample in df_samples:
+        total_reads = df_taxon_table[sample].sum()
         taxon_dict = {}
-        for OTU in taxon_table_df[taxon_table_taxonomy + [sample]].values.tolist():
-            taxon = [item for item in OTU[0:6] if item != ''][-1]
+        for OTU in df_taxon_table[df_taxon_cols + [sample]].values.tolist():
+            taxon = [i for i in OTU[:-1] if i != ''][-1]
             if taxon not in taxon_dict.keys():
                 n_reads = OTU[-1]
-                taxon_dict[taxon] = n_reads
+                if perlodes_measure == 'Presence/Absence' or perlodes_measure == 'Rel. Reads':
+                    taxon_dict[taxon] = n_reads
+                else:
+                    taxon_dict[taxon] = 1 if n_reads != 0 else 0
             else:
                 n_reads = OTU[-1]
-                taxon_dict[taxon] = taxon_dict[taxon] + n_reads
-        if presence_absence == True:
+                if perlodes_measure == 'Presence/Absence' or perlodes_measure == 'Rel. Reads':
+                    taxon_dict[taxon] = taxon_dict[taxon] + n_reads
+                else:
+                    add = 1 if n_reads != 0 else 0
+                    taxon_dict[taxon] = taxon_dict[taxon] + add
+        if perlodes_measure == "Presence/Absence":
             pa_list = [1 if i != 0 else 0 for i in taxon_dict.values()]
             all_reads.append(pa_list)
-        elif presence_absence == 'Relative':
-            rel_list = [round(i / total_reads * 100, 2) for i in taxon_dict.values()]
+        elif perlodes_measure == 'Rel. Reads':
+            rel_list = [i / total_reads * 100 for i in taxon_dict.values()]
             all_reads.append(rel_list)
         else:
             all_reads.append(list(taxon_dict.values()))
@@ -3570,209 +3794,29 @@ def convert_to_perlodes(path_to_outdirs, taxon_table_xlsx, taxon_table_df, sampl
     species = list(taxon_dict.keys())
     perlodes_df = pd.DataFrame(species, columns=['species'])
     perlodes_df.insert(0, '', index)
-    perlodes_df = pd.concat([perlodes_df, pd.DataFrame(all_reads, index=samples).transpose()], axis=1)
+    perlodes_df = pd.concat([perlodes_df, pd.DataFrame(all_reads, index=df_samples).transpose()], axis=1)
 
     # convert the df to match the (complicated) perlodes input format
-    columns = ['ID_ART', 'TAXON_NAME'] + samples
-    gewässertyp = ['Gewässertyp', ''] + [river_types_dict[i] for i in samples]
-    Taxaliste = ['Taxaliste', ''] + [taxa_list_dict[i] for i in samples]
-    Nutzung = ['Nutzung', ''] + [usage_dict[i] for i in samples]
+    columns = ['ID_ART', 'TAXON_NAME'] + df_samples
+    # Gewässertyp
+    gewässertyp = ['Gewässertyp', ''] + df_metadata_table['Perlodes_river_type'].values.tolist()
+    # Taxaliste
+    Taxaliste = ['Taxaliste', ''] + df_metadata_table['Perlodes_taxa_list'].values.tolist()
+    # Nutzung
+    Nutzung = ['Nutzung', ''] + df_metadata_table['Perlodes_usage'].values.tolist()
+
     taxa = [[1] + i[1:] for i in perlodes_df.values.tolist()]
     df_list = [gewässertyp] + [Taxaliste] + [Nutzung] + taxa
     perlodes_input_df = pd.DataFrame(df_list, columns=columns)
 
-    # write the filtered list to a dataframe
-    if presence_absence == True:
-        perlodes_directory = Path(str(path_to_outdirs) + "/" + "Perlodes" + "/" + taxon_table_xlsx.stem)
-        perlodes_xlsx = Path(str(perlodes_directory) + "_Perlodes_PA.xlsx")
-        perlodes_input_df.to_excel(perlodes_xlsx, index=False)
-    elif presence_absence == 'Relative':
-        perlodes_directory = Path(str(path_to_outdirs) + "/" + "Perlodes" + "/" + taxon_table_xlsx.stem)
-        perlodes_xlsx = Path(str(perlodes_directory) + "_Perlodes_RELATIVE_ABUNDANCE.xlsx")
-        perlodes_input_df.to_excel(perlodes_xlsx, index=False)
+    if perlodes_measure == 'Presence/Absence':
+        suffix = f'{table_display_name.stem}_PA'
+    elif perlodes_measure == 'Rel. Reads':
+        suffix = f'{table_display_name.stem}_RelReads'
     else:
-        perlodes_directory = Path(str(path_to_outdirs) + "/" + "Perlodes" + "/" + taxon_table_xlsx.stem)
-        perlodes_xlsx = Path(str(perlodes_directory) + "_Perlodes_ABUNDANCE.xlsx")
-        perlodes_input_df.to_excel(perlodes_xlsx, index=False)
-
-    st.success(f'Wrote Perlodes input file to: {perlodes_xlsx}')
-
-def convert_to_phylib(path_to_outdirs, taxon_table_xlsx, taxon_table_df, samples, metadata_df, traits_df, tool_settings):
-
-    #get the taxonomy from the operational taxon list
-    operational_taxon_list_df = pd.read_excel(Path(operational_taxon_list), sheet_name="TTT import").fillna('')
-
-    # load the taxon table and create a list
-    TaXon_table_xlsx = Path(TaXon_table_xlsx)
-    TaXon_table_df = pd.read_excel(TaXon_table_xlsx).fillna('')
-    meta_data_df = collect_metadata(TaXon_table_df)
-    TaXon_table_df = strip_metadata(TaXon_table_df)
-    TaXon_table_taxonomy = TaXon_table_df.columns.tolist()[0:7]
-    samples_list = TaXon_table_df.columns.tolist()[10:]
-
-    ## load the metadata -> freshwater type
-    Meta_data_table_xlsx = Path(str(path_to_outdirs) + "/" + "Meta_data_table" + "/" + TaXon_table_xlsx.stem + "_metadata.xlsx")
-    Meta_data_table_df = pd.read_excel(Meta_data_table_xlsx, header=0).fillna("")
-    Meta_data_table_samples = Meta_data_table_df['Samples'].tolist()
-    metadata_loc = Meta_data_table_df.columns.tolist().index(meta_data_to_test)
-    types_dict = {i[0]:i[1] for i in Meta_data_table_df[['Samples', meta_data_to_test]].values.tolist()}
-
-    ## drop samples with metadata called nan (= empty)
-    drop_samples = [i[0] for i in Meta_data_table_df.values.tolist() if i[metadata_loc] == ""]
-
-    ## test if samples have metadata
-    if drop_samples != []:
-        sg.PopupError("Please fill out all the metadata for all samples.")
-
-    ## test if all metadata for Phylib is available
-    elif len(set([True if i in Meta_data_table_df.columns.tolist() else False for i in ['Ökoregion', 'Makrophytenverödung', 'Begründung', 'Helophytendominanz', 'Diatomeentyp', 'Phytobenthostyp', 'Makrophytentyp', 'WRRL-Typ', 'Gesamtdeckungsgrad']])) != 1:
-        sg.PopupError("Please fill out all the required phylib metadata for all samples.")
-
-    elif sorted(Meta_data_table_samples) == sorted(samples_list):
-        # store hits and dropped OTUs
-        hit_list, dropped_list = [], []
-
-        # loop through the taxon table
-        for taxonomy in TaXon_table_df[TaXon_table_taxonomy].values.tolist():
-            ## test species
-            if taxonomy[6] != '' and taxonomy[6] in operational_taxon_list_df['Species'].values.tolist():
-                ## merge the OTU's taxonomy with OTL information
-                res = taxonomy + operational_taxon_list_df[operational_taxon_list_df['Species'].str.contains(taxonomy[6])][['DV-NR.', 'Taxon']].values.tolist()[0]
-
-            ## test genus
-            elif taxonomy[5] != '' and taxonomy[5] in operational_taxon_list_df['Genus'].values.tolist():
-                ## merge the OTU's taxonomy with OTL information
-                res = taxonomy + operational_taxon_list_df[operational_taxon_list_df['Genus'].str.contains(taxonomy[5])][['DV-NR.', 'Taxon']].values.tolist()[0]
-
-            ## test family
-            elif taxonomy[4] != '' and taxonomy[4] in operational_taxon_list_df['Family'].values.tolist():
-                ## merge the OTU's taxonomy with OTL information
-                res = taxonomy + operational_taxon_list_df[operational_taxon_list_df['Family'].str.contains(taxonomy[4])][['DV-NR.', 'Taxon']].values.tolist()[0]
-
-            ## test order
-            elif taxonomy[3] != '' and taxonomy[3] in operational_taxon_list_df['Order'].values.tolist():
-                ## merge the OTU's taxonomy with OTL information
-                res = taxonomy + operational_taxon_list_df[operational_taxon_list_df['Order'].str.contains(taxonomy[3])][['DV-NR.', 'Taxon']].values.tolist()[0]
-
-            ## test class
-            elif taxonomy[2] != '' and taxonomy[2] in operational_taxon_list_df['Class'].values.tolist():
-                ## merge the OTU's taxonomy with OTL information
-                res = taxonomy + operational_taxon_list_df[operational_taxon_list_df['Class'].str.contains(taxonomy[2])][['DV-NR.', 'Taxon']].values.tolist()[0]
-
-            ## test phylum
-            elif taxonomy[1] != '' and taxonomy[1] in operational_taxon_list_df['Phylum'].values.tolist():
-                ## merge the OTU's taxonomy with OTL information
-                res = taxonomy + operational_taxon_list_df[operational_taxon_list_df['Phylum'].str.contains(taxonomy[1])][['DV-NR.', 'Taxon']].values.tolist()[0]
-            else:
-                res = taxonomy + ['', '']
-                dropped_list.append(taxonomy)
-
-            hit_list.append(res)
-
-        ## create a dataframe
-        ## create a new df and export it as TaXon table
-        df = pd.DataFrame(hit_list, columns=TaXon_table_df.columns[0:7].values.tolist() + ['DV-NR.', 'Taxon (Phylib)'])
-        concatenated_df = pd.concat([df, TaXon_table_df[samples_list + ['Similarity', 'Status', 'seq']]], axis=1)
-        reordered_df = concatenated_df[['ID', 'Phylum', 'Class', 'Order', 'Family', 'Genus', 'Species', 'Similarity', 'Status', 'DV-NR.', 'Taxon (Phylib)', 'seq'] + samples_list]
-        reordered_metadata_df = add_metadata(reordered_df, meta_data_df)
-        phylib_TaXon_Table = Path(str(path_to_outdirs) + "/" + "TaXon_tables" + "/" + TaXon_table_xlsx.stem + "_phylib.xlsx")
-        reordered_metadata_df.to_excel(phylib_TaXon_Table, index=False)
-
-        # create an output list for phylib
-        messwerte_list = []
-        messtellen_list = []
-
-        for sample in samples_list:
-            ## collect information about the sampling site
-            sample_metadata_df = Meta_data_table_df.loc[Meta_data_table_df['Samples'] == sample]
-            messstelle = sample
-            ökoregion = sample_metadata_df['Ökoregion'].values.tolist()[0]
-            Makrophytenverödung = sample_metadata_df['Makrophytenverödung'].values.tolist()[0]
-            Begründung = sample_metadata_df['Begründung'].values.tolist()[0]
-            Helophytendominanz = sample_metadata_df['Helophytendominanz'].values.tolist()[0]
-            Diatomeentyp = sample_metadata_df['Diatomeentyp'].values.tolist()[0]
-            Phytobenthostyp = sample_metadata_df['Phytobenthostyp'].values.tolist()[0]
-            Makrophytentyp = sample_metadata_df['Makrophytentyp'].values.tolist()[0]
-            WRRL_Typ = sample_metadata_df['WRRL-Typ'].values.tolist()[0]
-            Gesamtdeckungsgrad = sample_metadata_df['Gesamtdeckungsgrad'].values.tolist()[0]
-            messtellen_list.append([messstelle, ökoregion, Makrophytenverödung, Begründung, Helophytendominanz, Diatomeentyp, Phytobenthostyp, Makrophytentyp, WRRL_Typ, Gesamtdeckungsgrad])
-
-            ## calcualte sum of reads for taxa with multiple OTUs
-            sample_df = reordered_metadata_df[[sample, 'DV-NR.', 'Taxon (Phylib)']]
-            reads_dict = {}
-            for taxon in sample_df.values.tolist():
-                key = taxon[2]
-                values = taxon[:2]
-                if key != '':
-                    if key not in reads_dict.keys():
-                        reads_dict[key] = values
-                    else:
-                        reads_dict[key] = [reads_dict[key][0] + values[0], values[1]]
-
-            ## remove duplicates
-            samples_taxa = [[key]+values for key,values in reads_dict.items() if values[0] != 0]
-
-            ## if PA data is required: Convert to 1/0
-            if presence_absence == True:
-                samples_taxa = [[i[0], 1, i[2]] for i in samples_taxa]
-
-            ## calculate the overall number of reads/specimens. This is required for later relative abundance calculation
-            sum_measurement = sum([i[1] for i in samples_taxa])
-
-            ## loop through all taxa
-            for taxon in samples_taxa:
-                ## if the taxon (assigned to the OTU) is present in the sample and present on the OTL, continue
-                ## add all relevant information to list (for df)
-                probe = sample
-                taxon_id = taxon[2]
-                taxonname = taxon[0]
-                form = "o.A."
-                messwert = taxon[1] / sum_measurement * 100
-                einheit = "%"
-                cf = ""
-                messwerte_list.append([messstelle, probe, taxon_id, taxonname, form, messwert, einheit, cf])
-
-        phylib_df_1 = pd.DataFrame(messtellen_list, columns=["Messstelle", "Ökoregion", "Makrophytenverödung", "Begründung", "Helophytendominanz", "Diatomeentyp", "Phytobenthostyp", "Makrophytentyp", "WRRL-Typ", "Gesamtdeckungsgrad"])
-        phylib_df_2 = pd.DataFrame(messwerte_list, columns=["Messstelle", "Probe", "Taxon", "Taxonname", "Form", "Messwert", "Einheit", "cf"])
-
-        if presence_absence == False:
-            phylib_directory = Path(str(path_to_outdirs) + "/" + "Phylib" + "/" + TaXon_table_xlsx.stem)
-            phylib_xlsx = Path(str(phylib_directory) + "_phylib_ABUNDANCE.xlsx")
-            writer = pd.ExcelWriter(phylib_xlsx, engine='xlsxwriter')
-        else:
-            phylib_directory = Path(str(path_to_outdirs) + "/" + "Phylib" + "/" + TaXon_table_xlsx.stem)
-            phylib_xlsx = Path(str(phylib_directory) + "_phylib_PA.xlsx")
-            writer = pd.ExcelWriter(phylib_xlsx, engine='xlsxwriter')
-        phylib_df_1.to_excel(writer, sheet_name='Messstelle', index=False)
-        phylib_df_2.to_excel(writer, sheet_name='Messwerte', index=False)
-        writer.save()
-
-        ################################################################################################################
-        ## create some plots and provide statistics
-        unique_original_taxa = list(k for k, _ in itertools.groupby(reordered_metadata_df[['Phylum', 'Class', 'Order', 'Family', 'Genus', 'Species']].values.tolist()))
-        len(unique_original_taxa)
-
-        unique_OTL_taxa = [i for i in set(reordered_metadata_df['Taxon (Phylib)'].values.tolist()) if i != '']
-        len(unique_OTL_taxa)
-
-        phylib_conversion_loss = {}
-        for taxon in unique_OTL_taxa:
-            all_taxa = reordered_metadata_df[reordered_metadata_df['Taxon (Phylib)'].str.contains(taxon)][['Phylum', 'Class', 'Order', 'Family', 'Genus', 'Species']].values.tolist()
-            unique_taxa = set([''.join(i) for i in all_taxa])
-            phylib_conversion_loss[taxon] = len(unique_taxa)
-
-        perlodes_conversion_loss = {k: v for k, v in sorted(phylib_conversion_loss.items(), key=lambda item: item[1])}
-
-        fig = go.Figure()
-        x_values = [i[:19] for i in list(perlodes_conversion_loss.keys())[-30:][::-1]] ## [:20] to cut names off
-        y_values = list(perlodes_conversion_loss.values())[-30:][::-1]
-        fig.add_trace(go.Bar(x=x_values, y=y_values, marker_color='blue'))
-        fig.update_yaxes(title='# taxa')
-        fig.update_layout(title='', showlegend=False, font_size=14, width=width_value, height=height_value, template=template)
-        phylib_plot = Path(str(phylib_directory) + "_phylib.pdf")
-        fig.write_image(phylib_plot)
-        phylib_plot = Path(str(phylib_directory) + "_phylib.html")
-        fig.write_html(phylib_plot)
+        suffix = f'{table_display_name.stem}_Haplotyes'
+    export_table("Perlodes", suffix, perlodes_input_df, "xlsx", False)
+    st.success(f'Wrote Perlodes input file.')
 
 def calculate_diathor_index():
     # Tables & Samples
@@ -3881,7 +3925,7 @@ def calculate_efi_index():
                 df_metadata_table[col] = values
             else:
                 df_metadata_table[col] = ''
-        export_taxon_table(table_display_name, df_taxon_table, df_metadata_table, '')
+        export_taxon_table(table_display_name, df_taxon_table, df_metadata_table, '', st.session_state['TTT_tableformat'])
         st.info('You table was updated - please fill out and reload you Taxon Table.')
         open_file(table_display_name)
         return
@@ -4053,6 +4097,7 @@ TTT_input_path_to_projects = ""
 if user_preferences_xlsx.exists():
     user_data_df = pd.read_excel(user_preferences_xlsx).fillna('')
     TTT_input_path_to_projects = user_data_df[user_data_df['Variable'] == 'TTT_input_path_to_projects']['Value'].values.tolist()[0]
+    TTT_tableformat = user_data_df[user_data_df['Variable'] == 'TTT_tableformat']['Value'].values.tolist()[0]
     TTT_height = user_data_df[user_data_df['Variable'] == 'TTT_height']['Value'].values.tolist()[0]
     TTT_width = user_data_df[user_data_df['Variable'] == 'TTT_width']['Value'].values.tolist()[0]
     TTT_showlegend = user_data_df[user_data_df['Variable'] == 'TTT_showlegend']['Value'].values.tolist()[0]
@@ -4132,8 +4177,10 @@ with st.sidebar:
         # Select Table
         st.write(""" ## Taxon Tables """)
 
-        taxon_tables_path = active_project_path / 'TaXon_tables' / '*.xlsx'
-        available_taxontables_list = glob.glob(str(taxon_tables_path))
+        # Collect available Files
+        taxon_tables_path = active_project_path / 'TaXon_tables'
+        # collect all .xlsx and .h5 files, skip temp files starting with ~ or ending with .tmp
+        available_taxontables_list = [str(f) for f in taxon_tables_path.glob("*") if f.suffix in (".xlsx", ".h5") and not f.name.startswith("~") and not f.name.endswith(".tmp")]
 
         if available_taxontables_list == []:
             st.info('Please first create a Taxon Table!')
@@ -4141,7 +4188,9 @@ with st.sidebar:
         else:
 
             if st.button('🔄 Refresh Available Tables', width='stretch'):
-                available_taxontables_list = glob.glob(str(taxon_tables_path))
+                available_taxontables_list = [str(f) for f in taxon_tables_path.glob("*") if
+                                              f.suffix in (".xlsx", ".h5") and not f.name.startswith(
+                                                  "~") and not f.name.endswith(".tmp")]
             available_taxontables_dict = {Path(i).name:Path(i) for i in available_taxontables_list}
             st.selectbox(label='Select a TaXon table:', options=sorted(available_taxontables_dict.keys()), key='selected_table_xlsx', index=0)
 
@@ -4153,8 +4202,14 @@ with st.sidebar:
             if st.button('📥 Load Table', type='primary', width='stretch'):
                 # Update table name for display
                 st.session_state['table_display_name'] = Path(active_taxontable_file)
+
                 # Taxon Table -> df_taxon_table
-                df_taxon_table = pd.read_excel(active_taxontable_file, sheet_name='Taxon Table').fillna('')
+                if st.session_state['table_display_name'].suffix == '.xlsx':
+                    df_taxon_table = pd.read_excel(active_taxontable_file, sheet_name='Taxon Table').fillna('')
+                else:
+                    df_taxon_table = pd.read_hdf(active_taxontable_file, key='Taxon Table').fillna('')
+
+                # Taxon Table cols
                 hash_loc = df_taxon_table.columns.tolist().index('Hash')
                 species_loc = df_taxon_table.columns.tolist().index('Species')
                 taxa_cols = df_taxon_table.columns.tolist()[hash_loc+1:species_loc+1]
@@ -4164,8 +4219,13 @@ with st.sidebar:
                 if 'Taxon' not in df_taxon_table.columns.tolist():
                     df_taxon_table.insert(similarity_loc, "Taxon", taxon_string)
                 st.session_state['df_taxon_table'] = df_taxon_table
+
                 # Metadata Table -> df_metadata_table
-                st.session_state['df_metadata_table'] = pd.read_excel(active_taxontable_file, sheet_name='Metadata Table').fillna('')
+                if st.session_state['table_display_name'].suffix == '.xlsx':
+                    st.session_state['df_metadata_table'] = pd.read_excel(active_taxontable_file, sheet_name='Metadata Table').fillna('')
+                else:
+                    st.session_state['df_metadata_table'] = pd.read_hdf(active_taxontable_file, key='Metadata Table').fillna('')
+
                 # Samples -> df_samples
                 seq_loc = st.session_state['df_taxon_table'].columns.tolist().index('Seq')
                 taxontable_samples = st.session_state['df_taxon_table'].columns.tolist()[seq_loc+1:]
@@ -4184,6 +4244,16 @@ with st.sidebar:
                     del st.session_state["df_taxon_table"]
                     del st.session_state["table_display_name"]
 
+                check_samples = [type(i)==int for i in metadata_samples]
+                if True in check_samples:
+                    st.error('⚠️ Your sample names cannot be float or int values! Please change your sample names to strings (non-numeric) ⚠️')
+                    del st.session_state["df_taxon_table"]
+                    del st.session_state["table_display_name"]
+
+                # Delete editor tables
+                st.session_state.pop('df_taxon_table_editor', None)
+                st.session_state.pop('df_metadata_table_editor', None)
+
             if 'df_taxon_table' in st.session_state and 'table_display_name' in st.session_state:
                 st.success(f'Active table: {st.session_state["table_display_name"].stem}')
                 if st.button('📄 Open Active Table', width='stretch'):
@@ -4193,6 +4263,10 @@ with st.sidebar:
 
             ################################################################################################################
             st.write(""" # Settings """)
+
+            ################################################################################################################
+            st.write(""" ### Table Format """)
+            TTT_tableformat = st.selectbox(label="Select Taxon Table Export Format:", options=[".xlsx", ".h5"], index=[".xlsx", ".h5"].index(TTT_tableformat), key="TTT_tableformat", help=format_help_text)
 
             ################################################################################################################
             st.write(""" ### Presentation """)
@@ -4246,6 +4320,7 @@ with st.sidebar:
 
             settings_keys = [
                 'TTT_input_path_to_projects',
+                'TTT_tableformat',
                 'TTT_height',
                 'TTT_width',
                 'TTT_showlegend',
@@ -4277,14 +4352,16 @@ if 'df_taxon_table' not in st.session_state or 'table_display_name' not in st.se
 else:
     expanded=False
 
+st.divider()
 st.markdown("## 🐙 TTTutorial")
-with st.expander(expanded=expanded, label='See more'):
+if st.toggle('Show More', key='TTTutorial'):
     TTTutorial()
 
 if path_to_projects.exists():
 
+    st.divider()
     st.markdown("## 🧬 Create Taxon Table")
-    with st.expander(expanded=expanded, label='See more'):
+    if st.toggle('Show More', key='Create Taxon Table'):
         st.success(
             "This section allows you to generate a **Taxon Table** by combining read and taxonomy data from your project imports. "
             "Select the appropriate read and taxonomy tables, choose import formats, and provide a name for the new Taxon Table. "
@@ -4299,17 +4376,24 @@ if path_to_projects.exists():
 
         a1, a2 = st.columns(2)
         with a1:
-            selected_read_table = st.selectbox(label='Select Read Table', options=import_folder_files.keys(), key='selected_read_table')
-            st.selectbox(label='Choose Import Format', options=['APSCALE'], key='read_table_import_format')
+            selected_read_table = st.selectbox(label='Select Read Table:', options=import_folder_files.keys(), key='selected_read_table')
+            st.selectbox(label='Choose Import Format:', options=['APSCALE'], key='read_table_import_format')
         with a2:
-            selected_taxonomy_table = st.selectbox(label='Select Taxonomy Table', options=import_folder_files.keys(), key='selected_taxonomy_table')
-            st.selectbox(label='Choose Import Format', options=['APSCALE', 'BOLDigger'], key='taxonomy_table_import_format')
+            selected_taxonomy_table = st.selectbox(label='Select Taxonomy Table:', options=import_folder_files.keys(), key='selected_taxonomy_table')
+            st.selectbox(label='Choose Import Format:', options=['APSCALE', 'BOLDigger'], key='taxonomy_table_import_format')
 
-        st.text_input(label='Enter Name of Taxon Table', key='taxon_table_creation_name')
+        a1, a2 = st.columns(2)
+        with a1:
+            taxon_table_creation_name = st.text_input(label='Enter Name of Taxon Table:', value=st.session_state['active_project_path'].stem, key='taxon_table_creation_name')
+        with a2:
+            st.selectbox(label='Select Export Format:', options=['.xlsx', '.h5'], key='taxon_table_export_format', help=format_help_text)
 
         if selected_read_table and selected_taxonomy_table:
             if st.button('Create Taxon Table'):
-                create_taxon_table()
+                if taxon_table_creation_name != '':
+                    create_taxon_table()
+                else:
+                    st.warning('Please enter a name first!')
 
 ########################################################################################################################
 
@@ -4320,8 +4404,60 @@ if 'df_taxon_table' in st.session_state and 'table_display_name' in st.session_s
     st.session_state['taxa_cols2'] = st.session_state['taxa_cols'] + ['Hash']
 
     ########################################################################################################################
+    # Table Editor
+    st.divider()
+    st.markdown("## 📄 Taxon Table Editor")
+    if st.toggle('Show More', key='Taxon Table Editor'):
+
+        if 'df_taxon_table_editor' not in st.session_state: st.session_state['df_taxon_table_editor'] = st.session_state['df_taxon_table'].copy()
+        if 'df_metadata_table_editor' not in st.session_state: st.session_state['df_metadata_table_editor'] = st.session_state['df_metadata_table'].copy()
+
+        st.success("This section allows you to manually adjust and update your Taxon Table and Metadata Table.")
+
+        col1, col2, col3 = st.columns(3)
+        with col1:
+            editor_table = st.selectbox("Select Table For Editing:", ["Taxon Table", "Metadata Table"], key="editor_table")
+        with col2:
+            editor_add_columns = st.text_input("Add New Trait or Metadata Column:", value="New Metadata")
+        with col3:
+            st.write("")
+            st.write("")
+            if st.button(f'Add Column: "{editor_add_columns}"', use_container_width=True):
+                if editor_table == "Taxon Table":
+                    if editor_add_columns not in st.session_state['df_taxon_table_editor'].columns:
+                        cols = st.session_state['df_taxon_table_editor'].columns
+                        seq_loc = cols.get_loc("Seq")
+                        st.session_state['df_taxon_table_editor'].insert(loc=seq_loc, column=editor_add_columns, value="")
+                else:
+                    if editor_add_columns not in st.session_state['df_metadata_table_editor'].columns:
+                        st.session_state['df_metadata_table_editor'].insert(loc=1, column=editor_add_columns, value="")
+
+        # ---------------------------
+        # Show editor WITHOUT updating session_state yet
+        # ---------------------------
+        if editor_table == "Taxon Table":
+            edited_df = st.data_editor(st.session_state['df_taxon_table_editor'], height=800, key="taxon_editor")
+        else:
+            edited_df = st.data_editor(st.session_state['df_metadata_table_editor'], height=800, key="meta_editor")
+
+        # ---------------------------
+        # Apply edits only when user clicks 'Submit'
+        # ---------------------------
+        if st.button("💾 Apply Changes To File", width='stretch'):
+            edited_df = edited_df.fillna('')
+            if editor_table == "Taxon Table":
+                st.session_state['df_taxon_table'] = edited_df.copy()
+                export_taxon_table(st.session_state['table_display_name'], edited_df, st.session_state['df_metadata_table'], '', st.session_state['TTT_tableformat'])
+                st.success("Taxon Table updated!")
+            else:
+                st.session_state['df_metadata_table'] = edited_df.copy()
+                export_taxon_table(st.session_state['table_display_name'], st.session_state['df_taxon_table'], edited_df, '', st.session_state['TTT_tableformat'])
+                st.success("Metadata Table updated!")
+
+    ########################################################################################################################
+    st.divider()
     st.markdown("## 🖥️ Basic Stats")
-    with st.expander(expanded=True, label='See more'):
+    if st.toggle('Show More', key='Basic Stats'):
         st.success(
             "This section provides an overview of key statistics describing your dataset. "
             "It summarizes sequencing depth, OTU richness, taxonomic resolution, and the most abundant taxa across samples. "
@@ -4344,8 +4480,9 @@ if 'df_taxon_table' in st.session_state and 'table_display_name' in st.session_s
             st.warning('Unable to calculate dataset statistics!')
 
     ########################################################################################################################
+    st.divider()
     st.markdown("## 🛠️ Table Processing")
-    with st.expander(expanded=False, label='See more'):
+    if st.toggle('Show More', key='Table Processing'):
         st.success(
             "This section allows you to process your taxon table before downstream analyses. "
             "You can merge replicates, subtract negative controls, filter by reads, samples, taxa, or traits, "
@@ -4507,6 +4644,16 @@ if 'df_taxon_table' in st.session_state and 'table_display_name' in st.session_s
             sample_filter()
         st.divider()
 
+        st.write('### Remove Low Coverage Samples')
+        col1, col2 = st.columns([2,6])
+        with col1:
+            lc_threshold = st.number_input(label='Minimum Sequencing Depth per Sample:', value=0, min_value=0, key='lc_threshold')
+        with col2:
+            st.write('')
+            st.info(f'Samples with <= {lc_threshold} reads will be discarded from the Taxon Table.')
+        if st.button('🔄 Remove Low-coverage Samples', width='stretch'):
+            empty_sample_remove()
+        st.divider()
 
         st.write('### Trait Filter')
         col1, col2 = st.columns([2,6])
@@ -4548,8 +4695,9 @@ if 'df_taxon_table' in st.session_state and 'table_display_name' in st.session_s
         st.divider()
 
     ########################################################################################################################
+    st.divider()
     st.markdown("## 🔁 Table Conversion")
-    with st.expander(expanded=False, label='See more'):
+    if st.toggle('Show More', key='Table Conversion'):
         st.success(
             "This section provides tools to convert and enhance your taxon tables. "
             "You can simplify redundant entries, combine multiple tables, import traits, sort or rename samples, "
@@ -4641,8 +4789,9 @@ if 'df_taxon_table' in st.session_state and 'table_display_name' in st.session_s
         st.divider()
 
     ########################################################################################################################
+    st.divider()
     st.markdown("## 📈 Metabarcoding Basics")
-    with st.expander(expanded=False, label='See more'):
+    if st.toggle('Show More', key='Metabarcoding Basics'):
         st.success(
             "This section allows you to explore the distribution and diversity of reads across your samples. "
             "You can generate read distribution diagrams, perform read-based rarefaction to assess sampling depth, "
@@ -4728,8 +4877,9 @@ if 'df_taxon_table' in st.session_state and 'table_display_name' in st.session_s
         st.divider()
 
     ########################################################################################################################
+    st.divider()
     st.markdown("## 🌱 Alpha Diversity")
-    with st.expander(expanded=False, label='See more'):
+    if st.toggle('Show More', key='Alpha Diversity'):
         st.success(
             "Explore the alpha diversity of your samples in this section. "
             "You can generate alpha diversity diagrams using various metrics and visualization types, "
@@ -4770,8 +4920,9 @@ if 'df_taxon_table' in st.session_state and 'table_display_name' in st.session_s
         st.divider()
 
     ########################################################################################################################
+    st.divider()
     st.markdown("## 🌎 Beta Diversity")
-    with st.expander(expanded=False, label='See more'):
+    if st.toggle('Show More', key='Beta Diversity'):
         st.success(
             "This section allows you to explore beta diversity across your samples. "
             "You can generate distance/dissimilarity matrices, perform PCoA and NMDS analyses, "
@@ -4855,8 +5006,9 @@ if 'df_taxon_table' in st.session_state and 'table_display_name' in st.session_s
         st.divider()
 
     ########################################################################################################################
+    st.divider()
     st.markdown("## 🧪 Sample Comparison")
-    with st.expander(expanded=False, label='See more'):
+    if st.toggle('Show More', key='Sample Comparison'):
         st.success(
             "Use this section to compare your samples based on metadata categories. "
             "You can generate Venn diagrams to visualize shared and unique taxa between 2–3 groups. "
@@ -4883,8 +5035,9 @@ if 'df_taxon_table' in st.session_state and 'table_display_name' in st.session_s
         st.divider()
 
     ########################################################################################################################
+    st.divider()
     st.markdown("## 🔍 Population Dynamics")
-    with st.expander(expanded=False, label='See more'):
+    if st.toggle('Show More', key='Population Dynamics'):
         st.success(
             "Analyze population-level variation in your metabarcoding dataset. "
             "Haplotype distribution plots allow you to examine how genetic variants within a taxon "
@@ -4906,8 +5059,9 @@ if 'df_taxon_table' in st.session_state and 'table_display_name' in st.session_s
         st.divider()
 
     ########################################################################################################################
+    st.divider()
     st.markdown("## 📍 Biogeography")
-    with st.expander(expanded=False, label='See more'):
+    if st.toggle('Show More', key='Biogeography'):
         st.success(
             "Explore the biogeographic patterns of your metabarcoding data by visualizing sampling sites and taxon distributions on interactive maps. "
             "The GBIF Occurrence Validation compares detected taxa with known occurrence records within a defined radius around each sampling site. "
@@ -4915,7 +5069,15 @@ if 'df_taxon_table' in st.session_state and 'table_display_name' in st.session_s
         )
 
         cols = st.session_state['df_metadata_table'].columns.tolist()
-        if "Latitude" in cols and "Longitude" in cols:
+        lat_lon_check = "Latitude" in cols and "Longitude" in cols
+        if lat_lon_check == True:
+            lat_data = list(st.session_state['df_metadata_table']['Latitude'].unique()) != ['']
+            lon_data = list(st.session_state['df_metadata_table']['Longitude'].unique()) != ['']
+        else:
+            lat_data = False
+            lon_data = False
+
+        if lat_lon_check == True and lat_data == True and lon_data == True:
             st.write('### GBIF Occurrence Validation')
             col1, col2 ,col3 = st.columns(3)
             with col1:
@@ -4950,11 +5112,12 @@ if 'df_taxon_table' in st.session_state and 'table_display_name' in st.session_s
             st.divider()
 
         else:
-            st.info('Please add the columns "Latitude" and "Longitude" to your Metadata Table!')
+            st.info('Please add the columns "Latitude" and "Longitude" to your Metadata Table and enter the GPS coordinates!')
 
     ########################################################################################################################
+    st.divider()
     st.markdown("## 📆 Time Series")
-    with st.expander(expanded=False, label='See more'):
+    if st.toggle('Show More', key='Time Series'):
         st.success(
             "Visualize how taxon richness changes over time or across sample groups. "
             "This time series analysis allows you to assess trends, detect seasonal patterns, or monitor experimental changes. "
@@ -4972,21 +5135,47 @@ if 'df_taxon_table' in st.session_state and 'table_display_name' in st.session_s
         with col3:
             ts_bootstraps = st.number_input('Select Bootstrap Repetitions:', 0, 5000, 100, key='ts_bootstraps')
 
+        df_samples = st.session_state['df_samples']
         st.info(f'Samples will be sorted on the X-axis according to the metadata table "Samples" column order: {",".join(df_samples[:3])} ... ')
         # --- Action Button 1 ---
         if st.button(f"🔄 Calculate Richness Over Time", width='stretch'):
             time_series_richness()
 
     ########################################################################################################################
+    st.divider()
     st.markdown("## 🌿 GBIF Modules")
-    with st.expander(expanded=False, label='See more'):
+    if st.toggle('Show More', key='GBIF Modules'):
         st.success(
             "The GBIF modules allow you to integrate your metabarcoding dataset with GBIF species data and tools. "
             "You can download occurrence records, enrich your taxon table, and prepare data for submission to GBIF. "
             "Ensure that your dataset meets the listed requirements to guarantee accurate processing and compatibility with GBIF workflows."
         )
 
-        st.write('### GBIF Data')
+        st.write('### GBIF Occurrence Data Conversion')
+        st.info("Download GBIF occurrence data and convert them to TTT.")
+        col1, col2, col3 = st.columns(3)
+        with col1:
+            st.write('1) Retrieve the dataset of interest from GBIF and download your records as .csv file.')
+            if st.button("Download GBIF occurrence data (Example)", width='stretch'):
+                webbrowser.open('https://www.gbif.org/occurrence/search?occurrenceStatus=PRESENT&geometry=POLYGON%28%2813.5633+48.97004%2C13.5591+48.9676%2C13.55214+48.96466%2C13.54764+48.96293%2C13.5446+48.95825%2C13.55295+48.94745%2C13.56053+48.9419%2C13.56782+48.94147%2C13.57033+48.94265%2C13.57212+48.94557%2C13.57271+48.9496%2C13.57824+48.95062%2C13.58114+48.94717%2C13.58416+48.94547%2C13.592+48.94515%2C13.59496+48.94739%2C13.58824+48.95398%2C13.58868+48.95715%2C13.59161+48.96027%2C13.59027+48.9628%2C13.58718+48.96537%2C13.58492+48.96796%2C13.58037+48.97015%2C13.57716+48.97003%2C13.57505+48.96635%2C13.57143+48.96547%2C13.56767+48.9672%2C13.56543+48.96902%2C13.5633+48.97004%29%29&taxonKey=V2')
+            st.write('Download -> Simple occurrence data -> Catalogue of Life (Taxonomic reference) -> Create download')
+        with col2:
+            st.write('2) Select your local GBIF occurrence data (.csv file).')
+            gbif_csv = st.file_uploader('', key='GBIF_csv')
+        with col3:
+            st.write('3) Convert the GBIF occurrence data to the taxon table format.')
+            GBIF_sample_options = ['year', 'month', 'countryCode', 'locality', 'locality+eventDate', 'locality+month', 'locality+year']
+            sample_def = st.selectbox('Select Sample Format:', GBIF_sample_options, key='GBIF_sample_options_selection')
+            gbif_table_name = st.text_input('Table Name:', 'GBIF occurrences', key='gbif_table_name')
+        if st.button("🔄 Convert GBIF Data to TTT", width='stretch'):
+            if gbif_csv:
+                GBIF_csv_df = pd.read_csv(gbif_csv, sep='\t', low_memory=False).fillna('')
+                convert_gbif_to_TTT(GBIF_csv_df, gbif_table_name, sample_def)
+            else:
+                st.warning('Please provide a GBIF .csv file!')
+        st.divider()
+
+        st.write('### Add GBIF Data to Taxon Table')
         st.info("Download GBIF species data and enrich the taxon table.")
         if st.button("🔄 Add GBIF Data", width='stretch'):
             gbif_accession()
@@ -5045,15 +5234,16 @@ if 'df_taxon_table' in st.session_state and 'table_display_name' in st.session_s
         st.divider()
 
     ########################################################################################################################
-    st.markdown("## 🇪🇺 Ecological Status Classes")
-    with st.expander(expanded=False, label='See more'):
+    st.divider()
+    st.markdown("## 🟢 Ecological Status Classes")
+    if st.toggle('Show More', key='Ecological Status Classes'):
         st.success(
             "This section allows you to calculate widely used ecological status indices for freshwater ecosystems. "
-            "You can compute the **European Fish Index (EFI)** and **Diathor Index**, as well as convert your taxon table into formats compatible with **Perlodes** and **Phylib** online tools. "
+            "You can compute the **European Fish Index (EFI)** and **Diathor Index**, as well as convert your taxon table into formats compatible with the **Perlodes** online tool. "
             "These indices help assess biodiversity, ecological quality, and ecosystem health based on species composition and abundance."
         )
 
-        st.write('### European Fish Index')
+        st.write('### European Fish Index Calculation')
         # --- Initialize structure ---
         col1, col2, col3 = st.columns(3)
         with col1:
@@ -5069,13 +5259,12 @@ if 'df_taxon_table' in st.session_state and 'table_display_name' in st.session_s
             st.write('Table 2: Available ecoregions for EFI calculation.')
             st.dataframe(pd.read_excel(efi_table, sheet_name='Sheet2').fillna(''), hide_index=True)
             efi_map = efi_table / 'WFD_conversion', 'efi_ecoregions.png'
-
         # --- Action Button ---
         if st.button(f"🔄 Calculate EFI", width='stretch'):
             calculate_efi_index()
         st.divider()
 
-        st.write('### Diathor Index')
+        st.write('### Diathor Index Calculation')
         # --- Initialize structure ---
         col1, col2, col3 = st.columns(3)
         with col1:
@@ -5089,7 +5278,7 @@ if 'df_taxon_table' in st.session_state and 'table_display_name' in st.session_s
             calculate_diathor_index()
         st.divider()
 
-        st.write('### Convert To Perlodes Format')
+        st.write('### Perlodes Conversion')
         # --- Initialize structure ---
         col1, col2 = st.columns([3,6])
         with col1:
@@ -5097,26 +5286,11 @@ if 'df_taxon_table' in st.session_state and 'table_display_name' in st.session_s
         with col2:
             st.write('')
             st.write('')
-            if st.button("🔗 Perlode Online Calculation", width='stretch'):
-                pass
+            if st.button("🔗 Perlodes Online Calculation", width='stretch'):
+                webbrowser.open('https://gewaesser-bewertung-berechnung.de/index.php/methoden_berechnung.html')
         # --- Action Button ---
         if st.button(f"🔄 Convert To Perlodes", width='stretch'):
-            st.info('Coming soon!')
-        st.divider()
-
-        st.write('### Convert To Phylib Format')
-        # --- Initialize structure ---
-        col1, col2 = st.columns([3,6])
-        with col1:
-            phylib_measure = st.selectbox(label='Select Diversity Measure:', options=['Presence/Absence', 'Rel. Reads', f'{TTT_hash[:-1]} Diversity'], key='phylib_measure')
-        with col2:
-            st.write('')
-            st.write('')
-            if st.button("🔗 Phylib Online Calculation", width='stretch'):
-                pass
-        # --- Action Button ---
-        if st.button(f"🔄 Convert To Phylib", width='stretch'):
-            st.info('Coming soon!')
+            convert_to_perlodes()
         st.divider()
 
 else:

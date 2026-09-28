@@ -1,0 +1,155 @@
+Metadata-Version: 2.4
+Name: taxontabletools2
+Version: 2.4.0
+Summary: Taxontabletools2 - A comprehensive, platform-independent graphical user interface software to explore and visualise DNA metabarcoding data
+Home-page: https://pypi.org/project/taxontabletools2
+Author: Till-Hendrik Macher
+Author-email: macher@uni-trier.de
+License: MIT
+Classifier: Programming Language :: Python :: 3
+Classifier: Programming Language :: Python :: 3.11
+Classifier: Programming Language :: Python :: 3.12
+Classifier: Programming Language :: Python :: 3.13
+Classifier: License :: OSI Approved :: MIT License
+Classifier: Operating System :: OS Independent
+Requires-Python: >=3.11
+Description-Content-Type: text/markdown
+License-File: LICENSE
+Requires-Dist: streamlit<2,>=1.64.0
+Requires-Dist: stqdm>=0.2.1
+Requires-Dist: streamlit-sortables>=0.3.1
+Requires-Dist: watchdog>=6.0.0
+Requires-Dist: pandas<3,>=2.3.3
+Requires-Dist: numpy<3,>=2.4.2
+Requires-Dist: tables>=3.11.1
+Requires-Dist: openpyxl>=3.1.5
+Requires-Dist: xlsxwriter>=3.2.9
+Requires-Dist: biom-format>=2.1.17
+Requires-Dist: natsort>=8.4.0
+Requires-Dist: scipy<2,>=1.17.1
+Requires-Dist: scikit-learn<2,>=1.9.1
+Requires-Dist: scikit-bio<0.8,>=0.7.2
+Requires-Dist: statsmodels>=0.14.6
+Requires-Dist: pymannkendall>=1.4.3
+Requires-Dist: plotly<7,>=6.5.2
+Requires-Dist: kaleido<2,>=1.2.0
+Requires-Dist: matplotlib<4,>=3.10.8
+Requires-Dist: matplotlib-venn>=1.1.2
+Requires-Dist: pycirclize>=1.10.1
+Requires-Dist: geopandas<2,>=1.1.4
+Requires-Dist: shapely<3,>=2.1.2
+Requires-Dist: pygbif>=0.6.6
+Requires-Dist: requests>=2.32.5
+Requires-Dist: psutil>=7.2.2
+Requires-Dist: tqdm>=4.67.3
+Requires-Dist: update_checker>=1.0.0
+Requires-Dist: GitPython>=3.1.46
+Dynamic: author
+Dynamic: author-email
+Dynamic: classifier
+Dynamic: description
+Dynamic: description-content-type
+Dynamic: home-page
+Dynamic: license
+Dynamic: license-file
+Dynamic: requires-dist
+Dynamic: requires-python
+Dynamic: summary
+
+# TaxonTableTools2 (TTT)
+
+## Overview
+
+TaxonTableTools2 (TTT) is an easy-to-use graphical software designed for
+the analysis and visualization of DNA metabarcoding data. It enables
+biologists and researchers without bioinformatics experience to explore
+taxonomic datasets quickly, reproducibly, and interactively through a
+modern graphical user interface.
+
+TTT focuses on:
+* Intuitive biodiversity data exploration
+* Reproducible analysis workflows
+* Rapid visualization of metabarcoding results
+* Accessibility for non-programmers
+
+## Version 2 – Streamlit-based GUI
+
+TaxonTableTools2 represents a complete redesign of the original
+TaxonTableTools software.
+
+Because Version 2 was rewritten from the ground up, early releases may
+still contain bugs or incomplete features. Stability and functionality
+will continue to improve throughout 2026.
+
+Bug reports, feature requests, and suggestions are highly welcome.
+
+## Requirements
+* Python3.12 or higher
+* Miniconda (recommended)
+* Windows (W10 or W11)
+* macOS (M1 or M2)
+* Linux requires a manual installation via pip
+
+## Installation
+
+1.  Download and install [Miniconda](https://www.anaconda.com/download/success)
+
+2.  Open a Miniconda Terminal
+
+Windows: Search for ‘Anaconda Powershell Prompt (Miniconda3)’
+
+macOS: Open a new Terminal window. The prompt should display the (base)
+environment.
+
+3.  Download the TTT Environment File
+
+* [Windows](https://github.com/TillMacher/TaxonTableTools2/blob/main/environments/taxontabletools2_env_windows_aarch64.yml)
+* [macOS](https://github.com/TillMacher/TaxonTableTools2/blob/main/environments/taxontabletools2_env_macos_aarch64.yml)
+
+4.  Create the TTT Environment (remember to adjust the PATH to match your local file!)
+   ```sh
+   conda env create -f taxontabletools2_env_windows_aarch64.yml
+   ```
+
+5.  Activate the Environment
+   ```sh
+   conda activate TTT
+   ```
+
+6.  Start TaxonTableTools2
+   ```sh
+   taxontabletools2
+   ```
+
+Your browser will automatically open the graphical user interface.
+
+## Tutorial
+
+Documentation and tutorials are currently under development and will be
+released soon.
+
+## Reporting Issues
+
+If you encounter bugs or unexpected behaviour:
+* open an issue in the GitHub repository
+* contact me directly via email
+
+Community feedback strongly contributes to improving TTT.
+
+## Citation
+
+If you use TaxonTableTools in your research, please cite:
+
+Macher, T. H., Beermann, A. J., & Leese, F. (2021). TaxonTableTools—A
+comprehensive, platform-independent graphical user interface software to
+explore and visualise DNA metabarcoding data. Molecular Ecology
+Resources. https://doi.org/10.1111/1755-0998.13358
+
+
+## Development Status
+
+TaxonTableTools2 is actively developed and evolving. New analysis
+modules, visualization tools, and workflow improvements will be added
+continuously.
+
+Contributions and collaborations are welcome.
