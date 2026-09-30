@@ -1,2 +1,0 @@
-[console_scripts]
-taxontabletools2 = taxontabletools2.__main__:main
