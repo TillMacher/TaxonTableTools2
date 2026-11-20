@@ -1,119 +1,118 @@
 # TaxonTableTools2 (TTT)
 
-## Overview
+[![Downloads](https://static.pepy.tech/badge/taxontabletools2)](https://pepy.tech/project/taxontabletools2)
 
-TaxonTableTools2 (TTT) is an easy-to-use graphical software designed for
-the analysis and visualization of DNA metabarcoding data. It enables
-biologists and researchers without bioinformatics experience to explore
-taxonomic datasets quickly, reproducibly, and interactively through a
-modern graphical user interface.
+Graphical software to analyse and visualise DNA metabarcoding data – no programming required. TTT runs in your browser (Streamlit) and works with the output of [APSCALE](https://github.com/DominikBuchner/apscale) and [APSCALE-blast](https://github.com/TillMacher/apscale_blast), or any other pipeline.
 
-TTT focuses on:
-* Intuitive biodiversity data exploration
-* Reproducible analysis workflows
-* Rapid visualization of metabarcoding results
-* Accessibility for non-programmers
+* **Input:** a Taxon Table (`.xlsx`): one row per OTU/ESV with its taxonomy, sequence and reads per sample, plus a Metadata Table (one row per sample)
+* **Output:** interactive plots (saved as `.pdf` and `.html`), processed Taxon Tables and result tables (`.xlsx`) in your project folder
 
-## Version 2 – Streamlit-based GUI
+TTT2 is a complete redesign of the original TaxonTableTools. It is actively developed – bug reports and feature requests are very welcome.
 
-TaxonTableTools2 represents a complete redesign of the original
-TaxonTableTools software.
+## Installation
 
-Because Version 2 was rewritten from the ground up, early releases may
-still contain bugs or incomplete features. Stability and functionality
-will continue to improve throughout 2026.
+The easiest way is the TTT environment of the [APSCALE installer](https://github.com/TillMacher/apscale_installer), which installs TaxonTableTools2 and all its dependencies.
 
-Bug reports, feature requests, and suggestions are highly welcome.
+Alternatively, create the conda environment yourself (Python ≥ 3.11):
 
-## Requirements
-* Python3.10 or higher
-* Miniconda (recommended)
-* Windows (W10 or W11)
-* macOS (M1 or M2)
-* Linux requires a manual installation via pip
+1. Install [Miniconda](https://www.anaconda.com/download/success) and open a Miniconda terminal (Windows: "Anaconda Powershell Prompt (Miniconda3)", macOS: Terminal)
+2. Download the [environment file](https://github.com/TillMacher/TaxonTableTools2/blob/main/environments/taxontabletools2_env.yml)
+3. Create and activate the environment:
 
-## Conda Installation (recommended)
+```
+conda env create -f taxontabletools2_env.yml
+conda activate TTT
+```
 
-1.  Download and install [Miniconda](https://www.anaconda.com/download/success)
+Alternatively, install via pip:
 
-2.  Open a Miniconda Terminal
+```
+pip install taxontabletools2
+```
 
-Windows: Search for ‘Anaconda Powershell Prompt (Miniconda3)’
+### Optional programs
 
-macOS: Open a new Terminal window. The prompt should display the (base)
-environment.
+Some modules use external programs. They are only needed for these modules; TTT checks whether they are installed and tells you what is missing.
 
-3.  Download the TTT Environment File
+| Program | Used for | Installation |
+|---|---|---|
+| [MAFFT](https://mafft.cbrc.jp/alignment/software/) | Multiple sequence alignment (phylogenetic tree, haplotype network) | `conda install -c bioconda mafft` |
+| [IQ-TREE](https://iqtree.github.io/) | Maximum-likelihood trees with model selection and bootstrap values | `conda install -c bioconda iqtree` |
+| [R](https://www.r-project.org/) | European Fish Index (EFI), Diathor | `conda install -c conda-forge r-base` |
+| [PICRUSt2](https://github.com/picrust/picrust2) | Predicted functions of bacteria (16S rRNA) | separate conda environment, see below |
 
-* [Mac & Windows](https://github.com/TillMacher/TaxonTableTools2/blob/main/environments/taxontabletools2_env.yml)
+PICRUSt2 needs pandas < 3 and is therefore installed in its own environment (TTT runs it there automatically):
 
-4.  Create the TTT Environment (remember to adjust the PATH to match your local file!)
-   ```sh
-   conda env create -f taxontabletools2_env_windows_aarch64.yml
-   ```
+```
+conda create -n picrust2 -c conda-forge -c bioconda "picrust2>=2.6.4"
+```
 
-5.  Activate the Environment
-   ```sh
-   conda activate TTT
-   ```
+On Apple silicon Macs (M1–M4), some PICRUSt2 dependencies only exist for Intel Macs, so the Intel versions are installed (they run via Rosetta):
 
-6.  Start TaxonTableTools2
-   ```sh
-   taxontabletools2
-   ```
+```
+CONDA_SUBDIR=osx-64 conda create -n picrust2 -c conda-forge -c bioconda "picrust2>=2.6.4"
+conda activate picrust2
+conda config --env --set subdir osx-64
+```
 
-Your browser will automatically open the graphical user interface.
+## Usage
 
-## Manual pip Installation
+```
+conda activate TTT
+taxontabletools2
+```
 
-1. Install python 3.10 or higher (conda environment is recommended)
+The graphical interface opens in your browser. Select a working directory, create a project, and load a Taxon Table in the sidebar. All results are saved in the project folder.
 
-2. Install taxontabletool2 via pip
-   ```sh
-   pip install taxontabletools2
-   ```
+### Modules
 
-3. Install [scikit-bio](https://scikit.bio/install.html)
-   ```sh
-   conda install -c conda-forge scikit-bio
-   ```
-   OR
-   ```sh
-   pip install scikit-bio
-   ```
+**Start**
+* **Create Taxon Table:** combine a read table and a taxonomy table (e.g. from APSCALE and APSCALE-blast) into a Taxon Table
+* **Settings:** plot layout (template, colours, font size, grid lines, export size) with a live example plot
 
-4. Start TaxonTableTools2
-   ```sh
-   taxontabletools2
-   ```
+**Taxon Table**
+* **Taxon Table Editor:** edit the Taxon and Metadata Table, e.g. add sampling dates or coordinates
+* **Basic Stats:** reads, OTUs/ESVs, taxonomic resolution and the most frequent taxa
+* **Table Processing:** replicate merging, negative control subtraction, read filter, normalisation (rarefaction), taxonomic filter (incl. similarity and e-value thresholds), sample filter, low-coverage samples, trait filter
+* **Table Conversion:** simplify, combine tables, sort and rename samples, export FASTA, ORF check
+* **Traits:** add traits from your own tables, from GBIF (accepted name, habitat, IUCN Red List category) or predicted bacterial functions (PICRUSt2). PICRUSt2 results are also saved as Taxon Tables (KEGG orthologs, enzymes, MetaCyc pathways) that can be analysed in TTT
 
-## Tutorial
+**Analyses**
+* **Read Proportions:** read distribution, rarefaction curves, read/ESV auto-correlation
+* **Alpha Diversity:** richness, evenness and Shannon diversity, circle diagrams
+* **Beta Diversity:** similarity matrices, PCoA, NMDS, nestedness & turnover, RDA (several environmental variables)
+* **Sample Comparison:** Venn diagrams and UpSet charts
+* **Population Dynamics:** haplotype distribution, phylogenetic trees (Neighbor-Joining or maximum likelihood with IQ-TREE) and haplotype networks
+* **Time Series:** richness over time (incl. trends) and animated timelines (`.mp4`/`.gif`)
+* **Metadata Comparison:** compare Metadata Table columns as box, violin, scatter or bar plot (with Spearman correlation), or three columns as 3D scatter plot
 
-Documentation and tutorials are currently under development and will be
-released soon.
+**External Data & Indices**
+* **Biogeography:** sampling site maps
+* **GBIF:** convert GBIF occurrences, GBIF validation (synonym check, habitat, occurrence validation per region – same flags as APSCALE-blast), conversion for GBIF upload
+* **Ecological Status Classes:** European Fish Index (EFI), Diathor (diatom indices), Perlodes conversion and import of Perlodes results into the Metadata Table
 
-## Reporting Issues
+### Taxon Table format
 
-If you encounter bugs or unexpected behaviour:
-* open an issue in the GitHub repository
-* contact me directly via email
+| Hash | Phylum | Class | Order | Family | Genus | Species | Similarity | *traits (optional)* | Seq | Sample 1 | Sample 2 | … |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
 
-Community feedback strongly contributes to improving TTT.
+The second sheet ("Metadata Table") has the column `Samples` with all sample names, followed by any metadata columns (e.g. site, date, latitude, longitude). Example files are included in the package (`read_table_example.xlsx`, `taxonomy_table_example.xlsx`).
 
 ## Citation
 
-If you use TaxonTableTools in your research, please cite:
+If you use TaxonTableTools, please cite:
 
-Macher, T. H., Beermann, A. J., & Leese, F. (2021). TaxonTableTools—A
-comprehensive, platform-independent graphical user interface software to
-explore and visualise DNA metabarcoding data. Molecular Ecology
-Resources. https://doi.org/10.1111/1755-0998.13358
+* **TaxonTableTools:** Macher, Beermann & Leese (2021) Molecular Ecology Resources 21: 1705–1714. https://doi.org/10.1111/1755-0998.13358
 
+Please also cite the programs and data you used:
 
-## Development Status
+* **MAFFT:** Katoh & Standley (2013) Molecular Biology and Evolution 30: 772–780. https://doi.org/10.1093/molbev/mst010
+* **IQ-TREE:** Wong et al. (2025) IQ-TREE 3, EcoEvoRxiv. https://doi.org/10.32942/X2P62N (and Minh et al. (2020) Molecular Biology and Evolution 37: 1530–1534. https://doi.org/10.1093/molbev/msaa015)
+* **PICRUSt2:** Douglas et al. (2020) Nature Biotechnology 38: 685–688. https://doi.org/10.1038/s41587-020-0548-6
+* **GBIF:** the DOI of the GBIF occurrence download or GBIF.org (year) GBIF Home Page, https://www.gbif.org
+* **EFI:** Pont et al. (2006) Journal of Applied Ecology 43: 70–80. https://doi.org/10.1111/j.1365-2664.2005.01126.x
+* **Diathor:** Nicolosi Gelis et al. (2022) Ecological Modelling 465: 109859. https://doi.org/10.1016/j.ecolmodel.2021.109859
 
-TaxonTableTools2 is actively developed and evolving. New analysis
-modules, visualization tools, and workflow improvements will be added
-continuously.
+## Reporting issues
 
-Contributions and collaborations are welcome.
+Please open an [issue](https://github.com/TillMacher/TaxonTableTools2/issues) or contact me via email (macher@uni-trier.de).

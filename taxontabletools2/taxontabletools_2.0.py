@@ -4,19 +4,13 @@ import numpy as np
 import subprocess
 import glob, sys, time, statistics, os.path, random
 from pathlib import Path
-import psutil
 import plotly.graph_objects as go
 import plotly.colors as pc
-import streamlit as st
-import pandas as pd
 import os
 import math
-import sys
-import subprocess
 import webbrowser
-import glob
 import requests, json
-from pathlib import Path
+import re
 import plotly.express as px
 from matplotlib import pyplot as plt
 from matplotlib_venn import venn2
@@ -25,14 +19,15 @@ from matplotlib_venn import venn3
 from matplotlib_venn import venn3_unweighted
 from scipy.spatial import distance
 from scipy.spatial import ConvexHull
+from scipy.spatial.distance import pdist, squareform
 import platform
 from skbio.stats.ordination import pcoa
+from skbio.stats.ordination import rda
 from sklearn.manifold import MDS
 from skbio import DistanceMatrix
 from skbio.stats.distance import anosim
 from pycirclize import Circos
 import plotly.io as pio
-import plotly.graph_objects as go
 from update_checker import UpdateChecker
 import importlib.metadata
 import statsmodels.api as sm
@@ -49,6 +44,10 @@ from itertools import product
 import shapely.wkt as wkt
 from pygbif import maps
 import warnings
+try:
+    from Bio.Data import CodonTable
+except ImportError:
+    CodonTable = None # Biopython is only needed for the ORF check
 import tables
 
 ########################################################################################################################
@@ -202,14 +201,25 @@ tax_level_plurals = {'Kingdom':'Kingdoms', 'Phylum':'Phyla', 'Class':'Classes', 
 st.session_state['tax_level_plurals'] = tax_level_plurals
 showlabels_options = ['Hide', 'top left', 'top center', 'top right', 'middle left', 'middle center', 'middle right', 'bottom left', 'bottom center', 'bottom right']
 
-def check_package_update(packages):
+@st.cache_data(ttl=86400, show_spinner=False)
+def get_update_messages(packages):
+    # The update check needs internet: run it only once per day (cached) instead of on every click
+    messages = []
     for pkg in packages:
-        installed_version = importlib.metadata.version(pkg)
-        checker = UpdateChecker()
-        result = checker.check(package_name=pkg, package_version=installed_version)
-        if result:
-            print(f'\n{result}\n$ pip install --upgrade {pkg}\n')
-            st.sidebar.info(f'{result}\n\n$ pip install --upgrade {pkg}')
+        try:
+            installed_version = importlib.metadata.version(pkg)
+            checker = UpdateChecker()
+            result = checker.check(package_name=pkg, package_version=installed_version)
+            if result:
+                print(f'\n{result}\n$ pip install --upgrade {pkg}\n')
+                messages.append(f'{result}\n\n$ pip install --upgrade {pkg}')
+        except Exception:
+            pass # offline or package not installed via pip
+    return messages
+
+def check_package_update(packages):
+    for message in get_update_messages(packages):
+        st.sidebar.info(message)
 
 def get_package_versions(pkg):
     try:
@@ -244,21 +254,25 @@ def open_file(path: Path):
 
 def export_taxon_table(table_display_name, df_taxon_table, df_metadata_table, suffix, format='.xlsx'):
 
+    # work on copies (never change the loaded table by accident)
+    df_taxon_table = df_taxon_table.copy()
+    df_metadata_table = df_metadata_table.copy()
+
     ## collect remaining samples and filter metadata_df
     seq_loc = df_taxon_table.columns.tolist().index('Seq')
     samples = df_taxon_table.columns.tolist()[seq_loc+1::]
 
-    # Fix mixed cols
-    mixed_cols = [col for col in df_taxon_table.columns if df_taxon_table[col].apply(type).nunique() > 1]
+    # Fix mixed cols (only text columns can be mixed -> much faster than checking every sample column)
+    mixed_cols = [col for col in df_taxon_table.select_dtypes(include='object').columns if df_taxon_table[col].map(type).nunique() > 1]
     df_taxon_table[mixed_cols] = df_taxon_table[mixed_cols].astype(str)
-    mixed_cols = [col for col in df_metadata_table.columns if df_metadata_table[col].apply(type).nunique() > 1]
+    mixed_cols = [col for col in df_metadata_table.select_dtypes(include='object').columns if df_metadata_table[col].map(type).nunique() > 1]
     df_metadata_table[mixed_cols] = df_metadata_table[mixed_cols].astype(str)
 
     ## Calculate the number of empty OTUs
-    empty_otus_count = (~(df_taxon_table[samples] != 0).any(axis=1)).sum()
+    mask = (df_taxon_table[samples] != 0).any(axis=1)
+    empty_otus_count = (~mask).sum()
 
     ## Remove empty OTUs from dataframe
-    mask = (df_taxon_table[samples] != 0).any(axis=1)
     df_taxon_table = df_taxon_table[mask]
 
     if empty_otus_count != 0:
@@ -270,18 +284,39 @@ def export_taxon_table(table_display_name, df_taxon_table, df_metadata_table, su
     else:
         output_xlsx = table_display_name.parent / Path(f'{Path(table_display_name).stem}_{suffix}.xlsx')
 
-    ## sort taxon table
-    df_taxon_table = df_taxon_table.sort_values(by=['Phylum', 'Class', 'Order', 'Family', 'Genus', 'Species', 'Similarity'])
+    ## sort taxon table (only by the columns that exist)
+    sort_cols = [i for i in ['Phylum', 'Class', 'Order', 'Family', 'Genus', 'Species', 'Similarity'] if i in df_taxon_table.columns]
+    df_taxon_table = df_taxon_table.sort_values(by=sort_cols)
 
     ## export the dataframe
-    if st.session_state['TTT_tableformat'] == '.h5':
-        output_h5 = str(output_xlsx.with_suffix('.h5'))
-        df_taxon_table.to_hdf(output_h5, key='Taxon Table')
-        df_metadata_table.to_hdf(output_h5, key='Metadata Table')
+    saving_message = st.empty()
+    saving_message.info(f'Saving the table ({len(df_taxon_table):,} rows)...')
+    if format == '.h5':
+        output_file = output_xlsx.with_suffix('.h5')
+        df_taxon_table.to_hdf(output_file, key='Taxon Table', mode='w')
+        df_metadata_table.to_hdf(output_file, key='Metadata Table')
     else:
-        with pd.ExcelWriter(output_xlsx) as writer:
+        output_file = output_xlsx
+        with pd.ExcelWriter(output_file, engine='xlsxwriter') as writer: # xlsxwriter is much faster than openpyxl
             df_taxon_table.to_excel(writer, sheet_name='Taxon Table', index=False)
             df_metadata_table.to_excel(writer, sheet_name='Metadata Table', index=False)
+    saving_message.empty()
+
+    return output_file
+
+@st.cache_resource(show_spinner=False)
+def start_kaleido_server():
+    # Kaleido starts a new Chrome for every exported plot (~2 sec).
+    # Keeping one Chrome running in the background makes the pdf export ~5x faster.
+    try:
+        import kaleido
+        if hasattr(kaleido, 'start_sync_server'):
+            warnings.filterwarnings("ignore", message="The kopts argument is ignored")
+            kaleido.start_sync_server(silence_warnings=True)
+            return True
+    except Exception:
+        pass
+    return False
 
 def export_plot(folder_name, suffix, fig, lib):
 
@@ -297,7 +332,9 @@ def export_plot(folder_name, suffix, fig, lib):
     if lib == 'plotly':
         file_pdf = active_project_path / folder_name / f'{suffix}.pdf'
         file_html = active_project_path / folder_name / f'{suffix}.html'
+        TTT_plotly_style(fig, y_axis='keep')
         fig.update_layout(height=st.session_state['TTT_height'], width=st.session_state['TTT_width'])
+        start_kaleido_server()
         fig.write_image(file_pdf)
         fig.write_html(file_html)
         st.success(f'Saved plot as pdf and html!')
@@ -337,12 +374,13 @@ def rel_taxon_table(df_taxon_table):
     return df
 
 def simple_taxon_table(df_taxon_table):
+    """ Merge all hashes with identical taxonomy into one row (representative = hash with most reads) """
 
     df = df_taxon_table.copy()
 
     # Ensure Similarity exists; if not, create placeholder
     if "Similarity" not in df.columns:
-        df_taxon_table["Similarity"] = 0
+        df["Similarity"] = 0
 
     seq_loc = df.columns.tolist().index('Seq')
     hash_loc = df.columns.tolist().index('Hash')
@@ -353,31 +391,97 @@ def simple_taxon_table(df_taxon_table):
     # Create unique taxon key
     df["taxon_key"] = (df[df_taxon_cols].astype(str).agg("|".join, axis=1))
 
-    def pick_representative(sub):
-        # total reads per row
-        sub = sub.copy()
-        sub["_total_reads"] = sub[df_samples].sum(axis=1)
+    # Sort by total reads, so that the first row of each group is the representative row (highest total reads)
+    df["_total_reads"] = df[df_samples].sum(axis=1)
+    df = df.sort_values("_total_reads", ascending=False, kind="stable")
+    df["_similarity"] = pd.to_numeric(df["Similarity"], errors="coerce")
 
-        # representative row (highest total reads)
-        rep_row = sub.loc[sub["_total_reads"].idxmax()]
+    # Group and collapse (vectorised = much faster than looping over the groups)
+    grouped = df.groupby("taxon_key", sort=False)
+    simple_df = pd.concat([
+        grouped[["Hash"] + df_taxon_cols + ["Seq"]].first(),
+        grouped["_similarity"].max().rename("Similarity"),
+        grouped.size().rename("N_hashes"),  # number of merged hashes
+        grouped[df_samples].sum()
+    ], axis=1)
 
-        return pd.Series(
-            {
-                "Hash": rep_row["Hash"],
-                **{col: rep_row[col] for col in df_taxon_cols},
-                "Similarity": sub["Similarity"].max(),
-                "N_hashes": len(sub),  # 👈 number of merged hashes
-                "Seq": rep_row["Seq"],
-                **sub[df_samples].sum().to_dict()
-            }
-        )
-
-    # Group and collapse
-    simple_df = (df.groupby("taxon_key", group_keys=False).apply(pick_representative, include_groups=False).reset_index(drop=True))
     final_cols = (["Hash"] + df_taxon_cols + ["Similarity", "N_hashes", "Seq"] + df_samples)
-    simple_df = simple_df[final_cols]
+    simple_df = simple_df[final_cols].reset_index(drop=True)
 
     return simple_df
+
+def italic_species(value, species_names):
+    # species_names: all genus and species names of the table
+    # "Salmo trutta" -> "<i>Salmo trutta</i>", "a1b2c3 Salmo trutta" (ID + name) -> "a1b2c3 <i>Salmo trutta</i>"
+    # and "Salmo trutta (12)" (name + count) -> "<i>Salmo trutta</i> (12)"
+    if not isinstance(value, str) or '<i>' in value:
+        return value
+    count = ''
+    match = re.fullmatch(r'(.+) (\(\d+\))', value)
+    if match:
+        value, count = match.group(1), ' ' + match.group(2)
+    if value in species_names:
+        return f'<i>{value}</i>{count}'
+    if ' ' in value:
+        head, rest = value.split(' ', 1)
+        if rest in species_names:
+            return f'{head} <i>{rest}</i>{count}'
+    return value + count
+
+def TTT_plotly_style(fig, default_title=None, y_axis='zero'):
+    """ Applied to every plotly figure before it is shown and saved:
+        bold title, x/y grid (Settings), y-axis range and genus/species names in italic
+        y_axis: 'zero' = y-axis starts at 0 | 'percent' = 0 to 100 | 'fraction' = 0 to 1 | 'keep' = not changed (e.g. PCoA) """
+
+    # Y-axis range (categorical axes, e.g. in the UpSet chart, are not changed)
+    for axis in fig.select_yaxes():
+        if axis.type == 'category' or axis.categoryarray is not None or axis.visible is False:
+            continue
+        if y_axis == 'zero':
+            axis.rangemode = 'tozero'
+        elif y_axis == 'percent':
+            axis.range = [0, 100]
+        elif y_axis == 'fraction':
+            axis.range = [0, 1]
+
+    # Bold title (plots without a title get a default title)
+    title = fig.layout.title.text
+    if title in [None, ''] and default_title is not None:
+        title = default_title
+    if title not in [None, ''] and not str(title).startswith('<b>'):
+        fig.update_layout(title_text=f'<b>{title}</b>')
+
+    # X and Y grid (axes that explicitly have no grid, e.g. in the UpSet chart, are not changed)
+    template_layout = pio.templates[st.session_state['TTT_template']].layout
+    for axes, show, template_gridcolor in [(fig.select_xaxes(), st.session_state['TTT_xgrid'], template_layout.xaxis.gridcolor),
+                                           (fig.select_yaxes(), st.session_state['TTT_ygrid'], template_layout.yaxis.gridcolor)]:
+        for axis in axes:
+            if axis.visible is False:
+                continue
+            if show == False:
+                axis.showgrid = False
+            elif axis.showgrid is None:
+                axis.showgrid = True
+                if axis.gridcolor is None and template_gridcolor is None:
+                    axis.gridcolor = 'lightgrey'
+    fig.update_scenes(xaxis_showgrid=st.session_state['TTT_xgrid'], yaxis_showgrid=st.session_state['TTT_ygrid'])
+
+    # Species names in italic (legend, axis labels, text labels)
+    if 'df_taxon_table' in st.session_state:
+        df_taxon_table = st.session_state['df_taxon_table']
+        species_names = set([i for i in df_taxon_table['Species'].unique().tolist() + df_taxon_table['Genus'].unique().tolist() if re.fullmatch(r'[A-Z][a-z-]+( .+)?', str(i))])
+        for trace in fig.data:
+            if getattr(trace, 'name', None) is not None:
+                trace.name = italic_species(trace.name, species_names)
+            for attribute in ['x', 'y', 'text', 'hovertext']:
+                values = getattr(trace, attribute, None)
+                if isinstance(values, (list, tuple)) and len(values) > 0 and isinstance(values[0], str):
+                    setattr(trace, attribute, [italic_species(i, species_names) for i in values])
+        for axis in list(fig.select_xaxes()) + list(fig.select_yaxes()):
+            if axis.categoryarray is not None:
+                axis.categoryarray = [italic_species(i, species_names) for i in axis.categoryarray]
+
+    return fig
 
 def get_colors_from_scale(scale_name, n):
     if n == 1:
@@ -439,6 +543,34 @@ def concatenate_by_metadata(selected_metadata):
 
     return merged_df, updated_samples
 
+def metadata_for_samples(df_metadata_table, samples, metadata):
+    # Returns the metadata values in the same order as the samples (the Metadata Table can be sorted differently!)
+    sample_to_meta = dict(zip(df_metadata_table['Samples'], df_metadata_table[metadata]))
+    return [sample_to_meta.get(sample, '') for sample in samples]
+
+def lump_other(df_data, other_threshold):
+    # df_data: taxa (rows) x samples (columns)
+    # All taxa that make up less than X% of a sample are lumped into "Other" (separately for each sample)
+    if other_threshold <= 0:
+        return df_data
+    col_sums = df_data.sum(axis=0).replace(0, np.nan)
+    df_rel = df_data.div(col_sums, axis=1) * 100
+    below = df_rel.lt(other_threshold)
+    other_row = df_data.where(below, 0).sum(axis=0)
+    df_data = df_data.where(~below, 0)
+    df_data = df_data[(df_data != 0).any(axis=1)]  # drop taxa that are "Other" in all samples
+    df_data.loc['Other'] = other_row
+    return df_data
+
+def load_new_table(output_file):
+    # callback: select the new table in the sidebar and load it
+    st.session_state['selected_table_xlsx'] = Path(output_file).name
+    load_taxon_table(Path(output_file))
+
+def new_table_message(output_file, text):
+    st.success(f'{text} The new table was saved as "{Path(output_file).name}".')
+    st.button(f'📥 Continue with "{Path(output_file).name}"', on_click=load_new_table, args=(output_file,), key=f'load_{Path(output_file).name}')
+
 def convert_r_p(r, p):
     r = round(r, 3)
     if p >= 0.05:
@@ -464,10 +596,8 @@ def check_reads():
     return is_numeric
 
 ########################################################################################################################
-# Title
+# Title (shown in the sidebar, see below)
 TTT_version = get_package_versions("taxontabletools2")
-st.sidebar.markdown(f"# TaxonTableTools v{TTT_version}")
-check_package_update(["taxontabletools2"])
 
 ########################################################################################################################
 # Create Taxon Table
@@ -485,6 +615,9 @@ def create_taxon_table():
         taxonomy_table_df = pd.read_excel(selected_taxonomy_table)
     else:
         taxonomy_table_df = pd.read_parquet(selected_taxonomy_table)
+
+    # make sure the output folder exists
+    os.makedirs(st.session_state['active_project_path'] / 'TaXon_tables', exist_ok=True)
 
     # verify tables
     # read table
@@ -541,7 +674,7 @@ def create_taxon_table():
             st.success(f'Saved Taxon Table as: {to_h5_path}')
         else:
             to_excel_path = st.session_state['active_project_path'] / 'TaXon_tables' / str(st.session_state['taxon_table_creation_name'] + '_taxon_table.xlsx')
-            with pd.ExcelWriter(to_excel_path, engine="openpyxl") as writer:
+            with pd.ExcelWriter(to_excel_path, engine="xlsxwriter") as writer:
                 merged_df.to_excel(writer, sheet_name="Taxon Table", index=False)
                 metadata_df.to_excel(writer, sheet_name="Metadata Table", index=False)
             st.success(f'Saved Taxon Table as: {to_excel_path}')
@@ -598,13 +731,20 @@ def create_taxon_table():
             st.success(f'Saved Taxon Table as: {to_h5_path}')
         else:
             to_excel_path = st.session_state['active_project_path'] / 'TaXon_tables' / str(st.session_state['taxon_table_creation_name'] + '_taxon_table.xlsx')
-            with pd.ExcelWriter(to_excel_path, engine="openpyxl") as writer:
+            with pd.ExcelWriter(to_excel_path, engine="xlsxwriter") as writer:
                 merged_df.to_excel(writer, sheet_name="Taxon Table", index=False)
                 metadata_df.to_excel(writer, sheet_name="Metadata Table", index=False)
             st.success(f'Saved Taxon Table as: {to_excel_path}')
 
 ########################################################################################################################
 # Tutorial
+
+@st.cache_data(show_spinner=False)
+def read_example_tables():
+    path_to_ttt = Path(__file__).resolve().parent
+    read_table_df = pd.read_excel(path_to_ttt / 'read_table_example.xlsx').fillna('')
+    taxonomy_table_df = pd.read_excel(path_to_ttt / 'taxonomy_table_example.xlsx').fillna('').round(5)
+    return read_table_df, taxonomy_table_df
 
 def TTTutorial():
 
@@ -619,10 +759,10 @@ def TTTutorial():
 
     st.markdown(
         """
-        - Enter the path to your **APSCALE projects directory**.
+        - Enter the path to your **APSCALE projects directory** in the sidebar ("📂 Working directory").
         - TTT2 will automatically create a folder called **`TTT_projects`**.
-        - Select your newly created project from the dropdown menu.
-        - Click **"Open Active Project"** to access the project folder.
+        - Select your project in the sidebar (or create a new one).
+        - Click **"📂 Open folder"** to access the project folder (and **"🔄 Refresh"** after copying new files into it).
 
         Each project contains two subfolders:
         - 📂 `Import`
@@ -646,9 +786,7 @@ def TTTutorial():
         """
     )
 
-    path_to_ttt = Path(__file__).resolve().parent
-    read_table_df = pd.read_excel(path_to_ttt / 'read_table_example.xlsx').fillna('')
-    taxonomy_table_df = pd.read_excel(path_to_ttt / 'taxonomy_table_example.xlsx').fillna('').round(5)
+    read_table_df, taxonomy_table_df = read_example_tables()
 
     with st.expander("Example: Read Table"):
         st.dataframe(read_table_df)
@@ -660,7 +798,7 @@ def TTTutorial():
 
     st.markdown(
         """
-        Go to **"Create Taxon Table"**:
+        Go to the page **"🧬 Create Taxon Table"**:
         - Select your Read Table
         - Select your Taxonomy Table
         - Choose the correct file formats
@@ -676,16 +814,15 @@ def TTTutorial():
 
     st.markdown(
         """
-        - Load tables using the **"Load Table"** button.
-        - If your table does not appear, click **"Refresh"**.
+        - Select a table in the sidebar and click **"📥 Load Table"**.
 
-        In the **"Table Processing"** section, you can perform:
+        On the page **"🛠️ Table Processing"**, you can perform:
         - Replicate merging
         - Negative control subtraction
         - Additional preprocessing steps
 
         Each processing step creates a new Taxon Table version.
-        Remember to refresh and reload before continuing.
+        Click **"📥 Continue with ..."** (or load it in the sidebar) to continue working with the new table.
         """
     )
 
@@ -698,7 +835,7 @@ def TTTutorial():
             - as interactive `.html`
 
         - The data underlying each plot is also exported as a separate table.
-        - Plot appearance (fonts, colors, layout) can be customized via the sidebar.
+        - Plot appearance (fonts, colors, layout) can be customized on the page **"⚙️ Settings"**.
         """
     )
 
@@ -714,8 +851,8 @@ def basic_stats_reads():
 
     """ Calculate the number of reads per sample """
     samples = st.session_state['df_samples']
-    df_taxon_table = st.session_state['df_taxon_table'].copy()
-    y_values = {i:sum([j for j in df_taxon_table[i].values.tolist() if j != 0]) for i in samples}
+    df_taxon_table = st.session_state['df_taxon_table']
+    y_values = df_taxon_table[samples].sum().to_dict()
     y_values = dict(sorted(y_values.items(), reverse=True, key=lambda item: item[1]))
     x_values = list(y_values.keys())
 
@@ -733,6 +870,7 @@ def basic_stats_reads():
     fig.update_xaxes(title='Samples', title_font=dict(size=st.session_state['TTT_fontsize']), showticklabels=False, tickfont=dict(size=st.session_state['TTT_fontsize']))
     fig.update_layout(template=st.session_state['TTT_template'], font_size=st.session_state['TTT_fontsize'], title='Distribution of Reads')
 
+    TTT_plotly_style(fig)
     st.plotly_chart(fig, config=st.session_state['TTT_config'])
     st.write(
         f"Max: {max_reads:,.0f} | "
@@ -746,7 +884,7 @@ def basic_stats_OTUs():
     """ Calculate the number of OTUs per sample """
     samples = st.session_state['df_samples']
     df_taxon_table = st.session_state['df_taxon_table']
-    y_values = {i:len([j for j in df_taxon_table[i].values.tolist() if j != 0]) for i in samples}
+    y_values = (df_taxon_table[samples] != 0).sum().to_dict()
     y_values = dict(sorted(y_values.items(), reverse=True, key=lambda item: item[1]))
     x_values = list(y_values.keys())
 
@@ -758,6 +896,7 @@ def basic_stats_OTUs():
     fig.update_yaxes(title = st.session_state['TTT_hash'], title_font=dict(size=st.session_state['TTT_fontsize']), tickfont=dict(size=st.session_state['TTT_fontsize']))
     fig.update_xaxes(title='Samples', title_font=dict(size=st.session_state['TTT_fontsize']), showticklabels=False, tickfont=dict(size=st.session_state['TTT_fontsize']))
 
+    TTT_plotly_style(fig)
     st.plotly_chart(fig, config=st.session_state['TTT_config'])
     st.write(
         f"Max: {max_OTUs:,.0f} | "
@@ -770,15 +909,14 @@ def top_n_taxa_plot(n=15):
     samples = st.session_state['df_samples']
 
     # Get top-N taxa
-    all_species = [i for i in df_taxon_table['Species'].unique() if i != '']
-    species_occurrence_dict = {}
-    for species in all_species:
-        occurrence = len([i for i in df_taxon_table[df_taxon_table['Species'] == species][samples].sum().values.tolist() if i != 0])
-        species_occurrence_dict[species] = occurrence
-    species_occurrence_dict = dict(sorted(species_occurrence_dict.items(), key=lambda item: item[1], reverse=True))
+    df_species = df_taxon_table[df_taxon_table['Species'] != '']
+    all_species = df_species['Species'].unique().tolist()
+    # occurrence = number of samples in which a species was detected
+    species_occurrence = (df_species.groupby('Species')[samples].sum() != 0).sum(axis=1)
+    species_occurrence_dict = species_occurrence.sort_values(ascending=False).to_dict()
 
     # Plotly bar chart
-    x_values = [f'<i>{i}<i>' for i in list(species_occurrence_dict.keys())[:n]]
+    x_values = [f'<i>{i}</i>' for i in list(species_occurrence_dict.keys())[:n]]
     fig = go.Figure()
     fig.add_trace(go.Bar(
         x=x_values,  # Taxon names on x-axis
@@ -792,6 +930,7 @@ def top_n_taxa_plot(n=15):
     fig.update_yaxes(title = 'Occurrence', title_font=dict(size=st.session_state['TTT_fontsize']), tickfont=dict(size=st.session_state['TTT_fontsize']))
     fig.update_xaxes(title_font=dict(size=st.session_state['TTT_fontsize']), showticklabels=False, title='Species', tickfont=dict(size=st.session_state['TTT_fontsize']*0.6))
 
+    TTT_plotly_style(fig)
     st.plotly_chart(fig, config=st.session_state['TTT_config'])
 
     st.write(f'{len(all_species)} species across {len(samples)} samples')
@@ -812,6 +951,7 @@ def tax_res_plot():
     fig.update_yaxes(title = "Taxa", title_font=dict(size=st.session_state['TTT_fontsize']), tickfont=dict(size=st.session_state['TTT_fontsize']))
     fig.update_xaxes(title_font=dict(size=st.session_state['TTT_fontsize']), tickfont=dict(size=st.session_state['TTT_fontsize']))
 
+    TTT_plotly_style(fig)
     st.plotly_chart(fig, config=st.session_state['TTT_config'])
     st.write(f'{sum(y_values):,.0f} total taxa')
 
@@ -832,20 +972,14 @@ def collect_sample_stats():
     first_row = [n_OTUs, n_kingdoms, n_phyla, n_classes, n_orders, n_families, n_genera, n_species, n_reads]
 
     samples_info_list = []
-    for sample in df_samples:
-        sub_df = df_taxon_table[[sample, 'Hash', 'Kingdom', 'Phylum', 'Class', 'Order', 'Family', 'Genus', 'Species']]
-        sub_df = sub_df[sub_df[sample] != 0]
-
-        n_OTUs = len(sub_df['Hash'])
-        n_kingdoms = len(set([i for i in sub_df['Kingdom'].values.tolist() if i != '']))
-        n_phyla = len(set([i for i in sub_df['Phylum'].values.tolist() if i != '']))
-        n_classes = len(set([i for i in sub_df['Class'].values.tolist() if i != '']))
-        n_orders = len(set([i for i in sub_df['Order'].values.tolist() if i != '']))
-        n_families = len(set([i for i in sub_df['Family'].values.tolist() if i != '']))
-        n_genera = len(set([i for i in sub_df['Genus'].values.tolist() if i != '']))
-        n_species = len(set([i for i in sub_df['Species'].values.tolist() if i != '']))
-        n_reads = sum(sub_df[sample])
-        samples_info_list.append([sample, n_OTUs, n_kingdoms, n_phyla, n_classes, n_orders, n_families, n_genera, n_species, n_reads])
+    presence = df_taxon_table[df_samples].values != 0
+    for i, sample in enumerate(stqdm(df_samples, desc='Calculating sample statistics')):
+        sub_df = df_taxon_table.loc[presence[:, i], ['Hash', 'Kingdom', 'Phylum', 'Class', 'Order', 'Family', 'Genus', 'Species']]
+        row = [sample, len(sub_df)]
+        for taxon in ['Kingdom', 'Phylum', 'Class', 'Order', 'Family', 'Genus', 'Species']:
+            row.append(sub_df.loc[sub_df[taxon] != '', taxon].nunique())
+        row.append(df_taxon_table[sample].sum())
+        samples_info_list.append(row)
 
     sample_stats_df = pd.DataFrame(samples_info_list,
                                    columns=['Samples', 'Hash', 'Kingdoms', 'Phyla', 'Classes', 'Orders', 'Families', 'Genera', 'Species', 'Reads'])
@@ -870,10 +1004,10 @@ def collect_sample_stats():
     sample_stats_df = sample_stats_df.apply(format_numbers, axis=1)
 
     # Insert Dataset information
+    # (the index is set as a whole - changing single index values is not allowed in pandas 3)
     sample_stats_df = pd.concat(
-        [pd.DataFrame([first_row], columns=sample_stats_df.columns), sample_stats_df],
+        [pd.DataFrame([first_row], columns=sample_stats_df.columns, index=['Dataset']), sample_stats_df],
         ignore_index=False)
-    sample_stats_df.index.values[0] = "Dataset"
 
     st.dataframe(sample_stats_df)
 
@@ -922,8 +1056,9 @@ def replicate_merging():
 
     # --- merge complete replicate groups ---
     replicate_cols_to_drop = []
+    merged_columns = {}
 
-    for s, reps in expected.items():
+    for s, reps in stqdm(expected.items(), total=len(expected), desc='Merging replicates'):
 
         # Skip incomplete if we keep them
         if s in incomplete and missing_mode != "Remove":
@@ -935,29 +1070,30 @@ def replicate_merging():
 
         sub_df = df_taxon_table[existing_reps]
 
-        df_taxon_table[s] = sub_df.apply(
-            sum_if_less_than_X_zeros,
-            axis=1,
-            args=(cutoff_value,)
-        )
+        # Sum the replicates, but only keep reads of hashes that are present in >= cutoff replicates
+        # (vectorised version of sum_if_less_than_X_zeros -> much faster)
+        n_present = (sub_df != 0).sum(axis=1)
+        merged_reads = sub_df.sum(axis=1).where(n_present >= cutoff_value, 0)
 
+        merged_columns[s] = merged_reads
         replicate_cols_to_drop.extend(existing_reps)
 
-    # Drop replicate columns
-    if replicate_cols_to_drop:
-        df_taxon_table.drop(columns=replicate_cols_to_drop, inplace=True)
+    # Drop replicate columns and add merged columns
+    df_taxon_table = df_taxon_table.drop(columns=replicate_cols_to_drop)
+    df_taxon_table = pd.concat([df_taxon_table, pd.DataFrame(merged_columns)], axis=1)
 
-    # --- rebuild metadata based on actual remaining columns ---
+    # --- rebuild metadata based on actual remaining columns (keep the metadata of the first replicate) ---
     seq_loc = df_taxon_table.columns.get_loc('Seq')
-    final_samples = df_taxon_table.columns[seq_loc + 1:]
+    final_samples = df_taxon_table.columns[seq_loc + 1:].tolist()
 
-    df_metadata_table = pd.DataFrame({
-        "Samples": final_samples,
-        "Placeholder": ""
-    })
+    df_metadata_table = st.session_state['df_metadata_table'].copy()
+    replicate_to_sample = {r: s for s, reps in expected.items() if s in merged_columns for r in reps}
+    df_metadata_table['Samples'] = [replicate_to_sample.get(i, i) for i in df_metadata_table['Samples']]
+    df_metadata_table = df_metadata_table.drop_duplicates(subset='Samples', keep='first')
+    df_metadata_table = df_metadata_table.set_index('Samples').reindex(final_samples).fillna('').reset_index()
 
     # --- export ---
-    export_taxon_table(
+    output_file = export_taxon_table(
         table_display_name,
         df_taxon_table,
         df_metadata_table,
@@ -965,9 +1101,7 @@ def replicate_merging():
         st.session_state['TTT_tableformat']
     )
 
-    st.success(
-        f'Replicates merged → "{table_display_name.name.replace(".xlsx", "_merged.xlsx")}"'
-    )
+    new_table_message(output_file, f'Replicates of {len(merged_columns)} samples were merged.')
 
 def NC_subtraction():
     table_display_name = st.session_state['table_display_name']
@@ -976,7 +1110,7 @@ def NC_subtraction():
     df_NC_samples = st.session_state['df_NC_samples']
     NC_handling = st.session_state['NC_handling']
     df_samples = st.session_state['df_samples']
-    field_samples = sorted(set(df_samples) - set(df_NC_samples))
+    field_samples = [i for i in df_samples if i not in df_NC_samples] # keep the original sample order
 
     # --- Safety check ---
     if not df_NC_samples:
@@ -993,31 +1127,33 @@ def NC_subtraction():
     elif NC_handling == 'Subtract Mean':
         subtract_values = df_taxon_table[df_NC_samples].mean(axis=1)
 
-    elif NC_handling == 'Remove ESVs':
+    else: # 'Remove ESVs/OTUs/...'
         # Remove rows where any NC has > 0 reads
         mask = df_taxon_table[df_NC_samples].sum(axis=1) == 0
         df_taxon_table = df_taxon_table.loc[mask]
         subtract_values = None
 
     # Subtract row-wise from field samples
-    df_taxon_table[field_samples] = (df_taxon_table[field_samples].sub(subtract_values, axis=0).clip(lower=0))
+    if subtract_values is not None:
+        df_taxon_table[field_samples] = (df_taxon_table[field_samples].sub(subtract_values, axis=0).clip(lower=0))
 
     # Drop NCs
-    df_taxon_table.drop(columns=df_NC_samples, inplace=True, errors="ignore")
+    df_taxon_table = df_taxon_table.drop(columns=df_NC_samples, errors="ignore")
 
-    # New metadata df
-    df_metadata_table = pd.DataFrame([[i, ''] for i in field_samples], columns=['Samples', 'Placeholder'])
+    # Keep the metadata of the field samples
+    df_metadata_table = st.session_state['df_metadata_table'].copy()
+    df_metadata_table = df_metadata_table[df_metadata_table['Samples'].isin(field_samples)]
 
     # Export
     suffix = "NCsub"
-    export_taxon_table(
+    output_file = export_taxon_table(
         table_display_name,
         df_taxon_table,
         df_metadata_table,
         suffix, st.session_state['TTT_tableformat']
     )
 
-    st.success(f'Negative controls were subtracted and a new table was saved to "{str(table_display_name.name).replace(".xlsx", "_NCsub.xlsx")}"')
+    new_table_message(output_file, f'{len(df_NC_samples)} negative controls were processed ({NC_handling}).')
 
 def before_after_comparison():
     import pandas as pd
@@ -1128,14 +1264,14 @@ def read_based_filter():
     # Export
     df_taxon_table = df.copy()
     suffix = "read-filter"
-    export_taxon_table(
+    output_file = export_taxon_table(
         table_display_name,
         df_taxon_table,
         st.session_state['df_metadata_table'],
         suffix, st.session_state['TTT_tableformat']
     )
 
-    st.success(f'Table was filtered according to read thresholds and a new table was saved to "{str(table_display_name.name).replace(".xlsx", "_readfilter.xlsx")}"')
+    new_table_message(output_file, 'Table was filtered according to the read threshold.')
 
 def read_based_normalisation():
     table_display_name = st.session_state['table_display_name']
@@ -1145,36 +1281,34 @@ def read_based_normalisation():
     sub_sample_size = int(st.session_state['sub_sample_size'])
 
     df = df_taxon_table.copy()
-    hash_list = df["Hash"].tolist()
+    rng = np.random.default_rng()
+    n_too_small = 0
 
     for sample in df_samples:
-        read_df = df[[sample, "Hash"]].copy()
-        read_df = read_df[read_df[sample] != 0]
-        total_reads = read_df[sample].sum()
+        reads = df[sample].to_numpy().astype(np.int64)
+        total_reads = reads.sum()
 
         if sub_sample_size <= total_reads:
-            # Expand reads into list for subsampling
-            read_list = pd.Series(np.repeat(read_df["Hash"].to_list(), read_df[sample].to_list()))
-            # Random subsample
-            sub_sample = read_list.sample(n=sub_sample_size)
-            # Count reads per OTU
-            sub_sample_reads = sub_sample.value_counts().to_dict()
-            # Reconstruct OTU column in correct order
-            df[sample] = [sub_sample_reads.get(otu, 0) for otu in hash_list]
+            # Random subsample of reads without replacement
+            # (same result as expanding all reads into a list and drawing from it, but much faster and memory-friendly)
+            df[sample] = rng.multivariate_hypergeometric(reads, sub_sample_size)
         else:
             # Keep original reads if too few
-            df[sample] = df[sample]
+            n_too_small += 1
+
+    if n_too_small != 0:
+        st.warning(f'{n_too_small} sample(s) have fewer reads than the sub-sample size and were kept unchanged.')
 
     # Export
     suffix = "norm"
-    export_taxon_table(
+    output_file = export_taxon_table(
         table_display_name,
         df,
         df_metadata_table,
         suffix, st.session_state['TTT_tableformat']
     )
 
-    st.success(f"Table was normalized (subsample size = {sub_sample_size}) and saved to '{str(table_display_name.name).replace('.xlsx', '_norm.xlsx')}'")
+    new_table_message(output_file, f"Table was normalised (sub-sample size = {sub_sample_size:,} reads).")
 
 def taxonomic_filter():
     table_display_name = st.session_state['table_display_name']
@@ -1184,6 +1318,9 @@ def taxonomic_filter():
     taxon_select = st.session_state['taxon_select'] # taxonomic level
     selected_taxa = st.session_state['selected_taxa'] # list of taxa
     taxon_filter_action = st.session_state['taxon_filter_action']
+    min_similarity = st.session_state['taxon_filter_similarity'] # None = no threshold
+    max_evalue = st.session_state['taxon_filter_evalue'] # None = no threshold
+    evalue_col = st.session_state['taxon_filter_evalue_col'] # None if the table has no e-value column
 
     if len(selected_taxa) == 0:
         st.warning('Please select at least one taxon!')
@@ -1197,15 +1334,25 @@ def taxonomic_filter():
         df = df_taxon_table.copy()
         df_filtered = df[~df[taxon_select].isin(selected_taxa)]
 
+    # Similarity threshold: remove hits below the minimum similarity
+    if min_similarity is not None:
+        similarity = pd.to_numeric(df_filtered['Similarity'], errors='coerce')
+        df_filtered = df_filtered[similarity >= min_similarity]
+
+    # E-value threshold: remove hits above the maximum e-value
+    if max_evalue is not None and evalue_col is not None:
+        evalue = pd.to_numeric(df_filtered[evalue_col], errors='coerce')
+        df_filtered = df_filtered[evalue <= max_evalue]
+
     # Export
-    export_taxon_table(
+    output_file = export_taxon_table(
         table_display_name,
         df_filtered,
         st.session_state['df_metadata_table'],
         taxon_filter_suffix, st.session_state['TTT_tableformat']
     )
 
-    st.success(f'Table was filtered according to the selected taxa and a new table was saved to "{str(table_display_name.name).replace(".xlsx", f"_{taxon_filter_suffix}.xlsx")}"')
+    new_table_message(output_file, f'Table was filtered according to {len(selected_taxa)} selected taxa ({taxon_filter_action}): {len(df_taxon_table)} → {len(df_filtered)} {st.session_state["TTT_hash"]}.')
 
 def sample_filter():
     table_display_name = st.session_state['table_display_name']
@@ -1228,24 +1375,22 @@ def sample_filter():
         keepers = keep_cols + samples_to_filter
         df_filtered = df[keepers]
     elif sample_filter_action == 'Remove': # and keep the rest
-        all_samples = set(st.session_state['df_samples'])
-        keepers = all_samples - set(samples_to_filter)
-        mask = list(keep_cols) + list(keepers)
-        df_filtered = df[mask]
+        keepers = [i for i in st.session_state['df_samples'] if i not in samples_to_filter] # keep the sample order
+        df_filtered = df[keep_cols + keepers]
 
     # Update Metadata Table
     df_metadata_table = st.session_state['df_metadata_table'].copy()
     df_metadata_table = df_metadata_table[df_metadata_table['Samples'].isin(keepers)]
 
     # Export
-    export_taxon_table(
+    output_file = export_taxon_table(
         table_display_name,
         df_filtered,
         df_metadata_table,
         sample_filter_suffix, st.session_state['TTT_tableformat']
     )
 
-    st.success(f'Table was filtered according to the selected samples and a new table was saved to "{str(table_display_name.name).replace(".xlsx", f"_{sample_filter_suffix}.xlsx")}"')
+    new_table_message(output_file, f'Table was filtered according to {len(samples_to_filter)} selected samples ({sample_filter_action}).')
 
 def empty_sample_remove():
     table_display_name = st.session_state['table_display_name']
@@ -1254,11 +1399,8 @@ def empty_sample_remove():
     df_samples = st.session_state['df_samples']
     lc_threshold = st.session_state['lc_threshold']
 
-    remove_samples = []
-    for sample in df_samples:
-        reads_total = df_taxon_table[sample].sum()
-        if reads_total <= lc_threshold:
-            remove_samples.append(sample)
+    reads_total = df_taxon_table[df_samples].sum()
+    remove_samples = reads_total[reads_total <= lc_threshold].index.tolist()
 
     if remove_samples == []:
         st.info('No Samples to Remove!')
@@ -1268,8 +1410,8 @@ def empty_sample_remove():
         out_df1 = out_df1.drop(columns=remove_samples)
         out_df2 = df_metadata_table.copy()
         out_df2 = out_df2[~out_df2['Samples'].isin(remove_samples)]
-        export_taxon_table(table_display_name, out_df1, out_df2, f'min_{lc_threshold}', st.session_state['TTT_tableformat'])
-        st.success(f'Removed {len(remove_samples)} sample(s)!')
+        output_file = export_taxon_table(table_display_name, out_df1, out_df2, f'min_{lc_threshold}', st.session_state['TTT_tableformat'])
+        new_table_message(output_file, f'Removed {len(remove_samples)} sample(s) with <= {lc_threshold} reads.')
 
 def trait_filter():
     table_display_name = st.session_state['table_display_name']
@@ -1280,36 +1422,35 @@ def trait_filter():
     selected_trait_values = st.session_state['selected_trait_values'] # list of taxa
     trait_filter_action = st.session_state['trait_filter_action']
 
-    if len(selected_trait) == 0:
-        st.warning('Please select at least one taxon!')
+    if selected_trait is None:
+        st.warning('Please select a trait!')
         return
 
     if st.session_state['trait_type'] == 'string':
         # filter table
+        df = df_taxon_table.copy()
         if trait_filter_action == 'Keep': # and remove the rest
-            df = df_taxon_table.copy()
-            df_filtered = df[df[selected_trait].isin(selected_trait_values)]
+            df_filtered = df[df[selected_trait].astype(str).isin(selected_trait_values)]
         elif trait_filter_action == 'Remove':
-            df = df_taxon_table.copy()
-            df_filtered = df[~df[selected_trait].isin(selected_trait_values)]
+            df_filtered = df[~df[selected_trait].astype(str).isin(selected_trait_values)]
     else:
         # filter table
+        df = df_taxon_table.copy()
+        trait_values = pd.to_numeric(df[selected_trait], errors='coerce')
         if trait_filter_action == 'Keep': # and remove the rest
-            df = df_taxon_table.copy()
-            df_filtered = df[df[selected_trait] >= (selected_trait_values)]
+            df_filtered = df[trait_values >= selected_trait_values]
         elif trait_filter_action == 'Remove':
-            df = df_taxon_table.copy()
-            df_filtered = df[~df[selected_trait] >= (selected_trait_values)]
+            df_filtered = df[~(trait_values >= selected_trait_values)]
 
     # Export
-    export_taxon_table(
+    output_file = export_taxon_table(
         table_display_name,
         df_filtered,
         st.session_state['df_metadata_table'],
         trait_filter_suffix, st.session_state['TTT_tableformat']
     )
 
-    st.success(f'Table was filtered according to the selected traits and a new table was saved to "{str(table_display_name.name).replace(".xlsx", f"_{trait_filter_suffix}.xlsx")}"')
+    new_table_message(output_file, f'Table was filtered according to the trait "{selected_trait}".')
 
 ########################################################################################################################
 # Table conversion
@@ -1322,10 +1463,11 @@ def merge_taxon_tables():
     # Load second table
     df2_taxon_table_file = st.session_state['df2_taxon_table_file']
 
-    if str(df2_taxon_table_file) == 'None':
+    if df2_taxon_table_file is None:
+        st.warning('Please provide a second Taxon Table first!')
         return
     elif str(df2_taxon_table_file.name).endswith('.xlsx'):
-        df2_taxon_table = pd.read_excel(df2_taxon_table_file).fillna('')
+        df2_taxon_table = pd.read_excel(df2_taxon_table_file, sheet_name='Taxon Table').fillna('')
         df2_metadata_table = pd.read_excel(df2_taxon_table_file, sheet_name='Metadata Table').fillna('')
     else:
         st.warning('Please provide a table in .xlsx format!')
@@ -1342,201 +1484,87 @@ def merge_taxon_tables():
     species_loc1 = df1_taxon_table.columns.get_loc('Species')
     seq_loc1 = df1_taxon_table.columns.get_loc('Seq')
     trait_cols1 = list(df1_taxon_table.columns[species_loc1+2:seq_loc1])
-    df1_traits = df1_taxon_table[['Hash'] + trait_cols1]
-    df1_taxon_table = df1_taxon_table.drop(columns=trait_cols1)
+    taxonomy_cols = list(df1_taxon_table.columns[:species_loc1+2]) # Hash, Kingdom ... Species, Similarity
 
     species_loc2 = df2_taxon_table.columns.get_loc('Species')
     seq_loc2 = df2_taxon_table.columns.get_loc('Seq')
     trait_cols2 = list(df2_taxon_table.columns[species_loc2+2:seq_loc2])
-    df2_samples = df2_taxon_table.columns[seq_loc2+1:]
-    df2_traits = df2_taxon_table[['Hash'] + trait_cols2]
-    df2_taxon_table = df2_taxon_table.drop(columns=trait_cols2)
+    df2_samples = df2_taxon_table.columns[seq_loc2+1:].tolist()
 
-    ## calculate shared traits
-    shared_traits = list(set(trait_cols1) & set(trait_cols2))
+    ## calculate shared traits (keep the order of table 1)
+    shared_traits = [i for i in trait_cols1 if i in trait_cols2]
 
     if len(set(df1_samples) & set(df2_samples)) != 0:
         st.error('Error: Cannot merge tables with overlapping sample names!')
-    else:
-        ## Collect some stats
-        ESVs_1 = set(df1_taxon_table['Hash'].values.tolist())
-        ESVs_2 = set(df2_taxon_table['Hash'].values.tolist())
-        a_only = len(ESVs_1 - ESVs_2)
-        shared = len(ESVs_1 & ESVs_2)
-        b_only = len(ESVs_2 - ESVs_1)
-        total = a_only + shared + b_only
-        all_hashes = sorted(set(df1_taxon_table['Hash'].values.tolist() + df2_taxon_table['Hash'].values.tolist()))
+        return
 
-        st.markdown(f"""
-        **Shared ESVs:** {shared}  
-        **Original exclusive {TTT_hash}:** {a_only}  
-        **Added exclusive {TTT_hash}:** {b_only}  
-        **Total ESVs:** {total}
-        """)
+    ## Collect some stats
+    ESVs_1 = set(df1_taxon_table['Hash'])
+    ESVs_2 = set(df2_taxon_table['Hash'])
+    a_only = len(ESVs_1 - ESVs_2)
+    shared = len(ESVs_1 & ESVs_2)
+    b_only = len(ESVs_2 - ESVs_1)
+    total = a_only + shared + b_only
+    all_hashes = sorted(ESVs_1 | ESVs_2)
 
-        merged_taxon_table_df = pd.DataFrame()
-        for hash in stqdm(all_hashes, desc=f'Looping through {TTT_hash}'):
-            new_row = pd.DataFrame()
+    st.markdown(f"""
+    **Shared {TTT_hash}:** {shared}  
+    **Original exclusive {TTT_hash}:** {a_only}  
+    **Added exclusive {TTT_hash}:** {b_only}  
+    **Total {TTT_hash}:** {total}
+    """)
 
-            # Case 1: Present in both datasets: Merge them and select the taxonomy with the higher similarity
-            if hash in ESVs_1 and hash in ESVs_2:
-                # data from table 1
-                row1 = df1_taxon_table.loc[df1_taxon_table['Hash'] == hash]
-                data1 = row1.iloc[:, :10]
-                similarity1 = row1['Similarity'].values.tolist()[0]
-                reads1 = row1[df1_samples]
-                traits1 = df1_traits.loc[df1_traits['Hash'] == hash][shared_traits]
-                traits1['ESV merge'] = ['Shared']
+    ## Taxonomy + shared traits + sequence of both tables (one row per hash)
+    info_cols = taxonomy_cols + shared_traits + ['Seq']
+    info1 = df1_taxon_table[info_cols].set_index('Hash').reindex(all_hashes)
+    info2 = df2_taxon_table[info_cols].set_index('Hash').reindex(all_hashes)
 
-                # data from table 2
-                row2 = df2_taxon_table.loc[df2_taxon_table['Hash'] == hash]
-                data2 = row2.iloc[:, :10]
-                similarity2 = row2['Similarity'].values.tolist()[0]
-                reads2 = row2[df2_samples]
-                traits2 = df2_traits.loc[df2_traits['Hash'] == hash][shared_traits]
+    ## Case 1: Present in both datasets: select the taxonomy with the higher similarity
+    ## Case 2/3: Present in only one dataset: take the taxonomy of that dataset
+    in_1 = info1.index.isin(list(ESVs_1))
+    in_2 = info2.index.isin(list(ESVs_2))
+    similarity1 = pd.to_numeric(info1['Similarity'], errors='coerce').fillna(0)
+    similarity2 = pd.to_numeric(info2['Similarity'], errors='coerce').fillna(0)
+    use_table2 = (~in_1) | (in_1 & in_2 & (similarity2 > similarity1))
+    merged_info = info1.copy()
+    merged_info.loc[use_table2] = info2.loc[use_table2]
 
-                if data1.values.tolist() == data2.values.tolist():
-                    # Find the index of the column "Seq"
-                    col_index = data1.columns.get_loc("Seq")
-                    # Insert the new DataFrame columns before "Seq"
-                    data1_traits = pd.concat([data1.iloc[:, :col_index], traits1, data1.iloc[:, col_index:]], axis=1)
-                    new_row = pd.concat([data1_traits.reset_index(drop=True),
-                                         reads1.reset_index(drop=True),
-                                         reads2.reset_index(drop=True)], axis=1)
+    ## Mark the origin of each hash
+    merge_status = np.where(in_1 & in_2, 'Shared', np.where(in_1, 'Original', 'Added'))
+    merged_info.insert(merged_info.columns.get_loc('Seq'), 'ESV merge', merge_status)
 
-                elif similarity1 > similarity2:
-                    # Find the index of the column "Seq"
-                    col_index = data1.columns.get_loc("Seq")
-                    # Insert the new DataFrame columns before "Seq"
-                    data1_traits = pd.concat([data1.iloc[:, :col_index], traits1, data1.iloc[:, col_index:]], axis=1)
-                    new_row = pd.concat([data1_traits.reset_index(drop=True),
-                                         reads1.reset_index(drop=True),
-                                         reads2.reset_index(drop=True)], axis=1)
-                else:
-                    # Find the index of the column "Seq"
-                    col_index = data2.columns.get_loc("Seq")
-                    # Insert the new DataFrame columns before "Seq"
-                    data2_traits = pd.concat([data2.iloc[:, :col_index], traits2, data2.iloc[:, col_index:]], axis=1)
-                    new_row = pd.concat([data2_traits.reset_index(drop=True),
-                                         reads1.reset_index(drop=True),
-                                         reads2.reset_index(drop=True)], axis=1)
+    ## Reads of both tables (missing hashes = 0 reads)
+    reads1 = df1_taxon_table.set_index('Hash')[df1_samples].reindex(all_hashes).fillna(0)
+    reads2 = df2_taxon_table.set_index('Hash')[df2_samples].reindex(all_hashes).fillna(0)
 
-            # Case 2: Present in dataset 1: Fill up the other
-            elif hash in ESVs_1:
-                # data from table 1
-                row1 = df1_taxon_table.loc[df1_taxon_table['Hash'] == hash]
-                data1 = row1.iloc[:, :10]
-                reads1 = row1[df1_samples]
-                traits1 = df1_traits.loc[df1_traits['Hash'] == hash][shared_traits]
-                traits1['ESV merge'] = ['Original']
-
-                # data from table 2
-                reads2 = pd.DataFrame([[0] * len(df2_samples)], columns=df2_samples)
-
-                # Find the index of the column "Seq"
-                col_index = data1.columns.get_loc("Seq")
-                # Insert the new DataFrame columns before "Seq"
-                data1_traits = pd.concat([data1.iloc[:, :col_index], traits1, data1.iloc[:, col_index:]], axis=1)
-                new_row = pd.concat([data1_traits.reset_index(drop=True),
-                                     reads1.reset_index(drop=True),
-                                     reads2.reset_index(drop=True)], axis=1)
-
-            # Case 2: Present in dataset 1: Fill up the other
-            elif hash in ESVs_2:
-                # data from table 1
-                row2 = df2_taxon_table.loc[df2_taxon_table['Hash'] == hash]
-                data2 = row2.iloc[:, :10]
-                reads2 = row2[df2_samples]
-                traits2 = df2_traits.loc[df2_traits['Hash'] == hash][shared_traits]
-                traits2['ESV merge'] = ['Added']
-
-                # data from table 2
-                reads1 = pd.DataFrame([[0] * len(df1_samples)], columns=df1_samples)
-
-                # Find the index of the column "Seq"
-                col_index = data2.columns.get_loc("Seq")
-                # Insert the new DataFrame columns before "Seq"
-                data2_traits = pd.concat([data2.iloc[:, :col_index], traits2, data2.iloc[:, col_index:]], axis=1)
-                new_row = pd.concat([data2_traits.reset_index(drop=True),
-                                     reads1.reset_index(drop=True),
-                                     reads2.reset_index(drop=True)], axis=1)
-
-            else:
-                print('Whoops that should not happen!')
-
-            ## add to newly merged df
-            merged_taxon_table_df = pd.concat([merged_taxon_table_df, new_row], ignore_index=True)
+    merged_taxon_table_df = pd.concat([merged_info, reads1, reads2], axis=1).reset_index()
+    merged_taxon_table_df = merged_taxon_table_df.rename(columns={'index': 'Hash'})
 
     ## the merged_df is the new Taxon Table
     ## now create the Metadata Table
     ## calculate shared metadata
-    shared_metadata = list(set(df1_metadata_table.columns.tolist()) & set(df2_metadata_table.columns.tolist()))
+    shared_metadata = [i for i in df1_metadata_table.columns.tolist() if i in df2_metadata_table.columns.tolist()]
     export_metadata_table_df = pd.concat([df1_metadata_table[shared_metadata], df2_metadata_table[shared_metadata]], ignore_index=True)
     export_metadata_table_df['ESV merge'] = ['Original'] * len(df1_metadata_table) + ['Added'] * len(df2_metadata_table)
 
     ## export df
-    export_taxon_table(table_display_name, merged_taxon_table_df, export_metadata_table_df, table_merge_suffix, st.session_state['TTT_tableformat'])
+    output_file = export_taxon_table(table_display_name, merged_taxon_table_df, export_metadata_table_df, table_merge_suffix, st.session_state['TTT_tableformat'])
 
-    st.success(f'Tables were successfully merged!')
+    new_table_message(output_file, 'Tables were successfully merged!')
 
 def simplify_table(save=True):
 
     table_display_name = st.session_state['table_display_name']
     df_taxon_table = st.session_state['df_taxon_table'].copy()
-    df_taxon_cols = st.session_state['df_taxon_cols']
-    df_samples = st.session_state['df_samples']  # sample columns
     df_metadata_table = st.session_state['df_metadata_table']
 
-    # Ensure Similarity exists; if not, create placeholder
-    if "Similarity" not in df_taxon_table.columns:
-        df_taxon_table["Similarity"] = 0
-
-    # Create unique taxon key
-    df_taxon_table["taxon_key"] = (df_taxon_table[df_taxon_cols].astype(str).agg("|".join, axis=1))
-
-    def pick_representative(sub):
-        # total reads per row
-        sub = sub.copy()
-        sub["_total_reads"] = sub[df_samples].sum(axis=1)
-
-        # representative row (highest total reads)
-        rep_row = sub.loc[sub["_total_reads"].idxmax()]
-
-        return pd.Series(
-            {
-                "Hash": rep_row["Hash"],
-                **{col: rep_row[col] for col in df_taxon_cols},
-                "Similarity": sub["Similarity"].max(),
-                "N_hashes": len(sub),  # 👈 number of merged hashes
-                "Seq": rep_row["Seq"],
-                **sub[df_samples].sum().to_dict()
-            }
-        )
-
-    # Group and collapse
-    collapsed_df = (df_taxon_table
-                    .groupby("taxon_key", group_keys=False)
-                    .apply(pick_representative)
-                    .reset_index(drop=True)
-                    )
-
-    # Final column order
-    final_cols = (
-            ["Hash"]
-            + df_taxon_cols
-            + ["Similarity", "N_hashes", "Seq"]
-            + df_samples
-    )
-
-    collapsed_df = collapsed_df[final_cols]
+    # Merge hashes with identical taxonomy (same function as used for the plots)
+    collapsed_df = simple_taxon_table(df_taxon_table)
 
     if save == True:
         ## export the dataframe
-        simplified_table_xlsx = str(Path(table_display_name)).replace('.xlsx', '_simplified.xlsx')
-        with pd.ExcelWriter(simplified_table_xlsx) as writer:
-            collapsed_df.to_excel(writer, sheet_name='Taxon Table', index=False)
-            df_metadata_table.to_excel(writer, sheet_name='Metadata Table', index=False)
-        st.success(f'Table was simplified and saved to "{Path(simplified_table_xlsx).name}"')
+        output_file = export_taxon_table(table_display_name, collapsed_df, df_metadata_table, 'simplified', st.session_state['TTT_tableformat'])
+        new_table_message(output_file, f'Table was simplified: {len(df_taxon_table)} {st.session_state["TTT_hash"]} → {len(collapsed_df)} taxa.')
     else:
         return collapsed_df
 
@@ -1550,6 +1578,12 @@ def add_traits_from_file():
     if trait_import_taxon not in st.session_state['taxa_cols']:
         st.error(f'Please choose a vaild taxon as first column: {", ".join(st.session_state["taxa_cols"])}')
         return
+
+    # Only one row per taxon in the trait table (otherwise rows would be duplicated)
+    trait_import_df = trait_import_df.drop_duplicates(subset=trait_import_taxon, keep='first').fillna('')
+
+    # Existing traits with the same name are replaced
+    df_taxon_table = df_taxon_table.drop(columns=[i for i in trait_cols if i in df_taxon_table.columns])
 
     # Merge first
     df_merged = df_taxon_table.merge(
@@ -1565,6 +1599,7 @@ def add_traits_from_file():
     # Exclude traits already in the list
     new_cols = cols[:seq_idx] + trait_cols + ['Seq'] + [c for c in cols[seq_idx + 1:] if c not in trait_cols]
     df_merged = df_merged[new_cols]
+    df_merged[trait_cols] = df_merged[trait_cols].fillna('')
 
     # Export
     export_taxon_table(
@@ -1574,7 +1609,9 @@ def add_traits_from_file():
         '', st.session_state['TTT_tableformat']
     )
     st.session_state['df_taxon_table'] = df_merged.copy()
-    st.success(f'Traits were added and the original table was updated!')
+    species_loc = df_merged.columns.tolist().index('Species')
+    st.session_state['df_traits_table'] = df_merged.columns.tolist()[species_loc+1:df_merged.columns.tolist().index('Seq')]
+    st.success(f'{len(trait_cols)} trait(s) were added and the original table was updated!')
 
 def sort_samples():
     table_display_name = st.session_state['table_display_name']
@@ -1601,7 +1638,16 @@ def sample_rename():
     df_taxon_table = st.session_state['df_taxon_table'].copy()
     df_metadata_table = st.session_state['df_metadata_table'].copy()
     sample_rename_metadata = st.session_state['sample_rename_metadata']
-    rename_dict = {i: j for i, j in df_metadata_table[['Samples', sample_rename_metadata]].values.tolist()}
+    rename_dict = {i: str(j) for i, j in df_metadata_table[['Samples', sample_rename_metadata]].values.tolist()}
+
+    # Check the new names
+    new_names = list(rename_dict.values())
+    if '' in new_names:
+        st.error(f'Some samples have no value in "{sample_rename_metadata}". Please fill out all values first!')
+        return
+    if len(set(new_names)) != len(new_names):
+        st.error(f'The values in "{sample_rename_metadata}" are not unique. Sample names must be unique!')
+        return
 
     df_taxon_table = df_taxon_table.rename(columns=rename_dict)
     df_metadata_table['Old Sample Names'] = list(rename_dict.keys())
@@ -1616,7 +1662,8 @@ def sample_rename():
     )
     st.session_state['df_taxon_table'] = df_taxon_table.copy()
     st.session_state['df_metadata_table'] = df_metadata_table.copy()
-    st.success(f'Samples were sorted and the original table was updated!')
+    st.session_state['df_samples'] = df_metadata_table['Samples'].values.tolist()
+    st.success(f'Samples were renamed and the original table was updated!')
 
 def export_fasta():
     df_taxon_table = st.session_state['df_taxon_table'].copy()
@@ -1635,6 +1682,95 @@ def export_fasta():
 
     st.success(f'Hashes were saved as .FASTA file!')
 
+genetic_codes = {
+    "Standard": 1,
+    "Vertebrate Mitochondrial": 2,
+    "Yeast Mitochondrial": 3,
+    "Mold Protozoan and Coelenterate Mitochondrial and Mycoplasma/Spiroplasma": 4,
+    "Invertebrate Mitochondrial": 5,
+    "Ciliate Dasycladacean and Hexamita Nuclear": 6,
+    "Echinoderm and Flatworm Mitochondrial": 9,
+    "Euplotid Nuclear": 10,
+    "Bacterial Archaeal and Plant Plastid": 11,
+    "Alternative Yeast Nuclear": 12,
+    "Ascidian Mitochondrial": 13,
+    "Alternative Flatworm Mitochondrial": 14,
+    "Chlorophycean Mitochondrial": 16,
+    "Trematode Mitochondrial": 21,
+    "Scenedesmus obliquus Mitochondrial": 22,
+    "Thraustochytrium Mitochondrial": 23,
+    "Rhabdopleuridae Mitochondrial": 24,
+    "Candidate Division SR1 and Gracilibacteria": 25,
+    "Pachysolen tannophilus Nuclear": 26,
+    "Karyorelict Nuclear": 27
+}
+
+def count_clean_orfs(seq, codon_table_for_orf_check="Invertebrate Mitochondrial"):
+    """
+    Returns the number of reading frames (0,1,2) with zero stop codons (0-3).
+    0 = no open reading frame was found.
+    """
+
+    try:
+        codon_table_id = genetic_codes[codon_table_for_orf_check]
+    except:
+        codon_table_id = 1
+
+    seq = seq.upper().replace(" ", "")
+    stop_codons = set(CodonTable.unambiguous_dna_by_id[codon_table_id].stop_codons)
+
+    # Check all three forward reading frames
+    n_orfs = 0
+    for frame in (0, 1, 2):
+        count = 0
+        for i in range(frame, len(seq) - 2, 3):
+            if seq[i:i+3] in stop_codons:
+                count += 1
+        if count == 0:
+            n_orfs += 1  # Found a reading frame with no stop codons
+
+    return n_orfs
+
+def orf_check():
+    table_display_name = st.session_state['table_display_name']
+    df_taxon_table = st.session_state['df_taxon_table'].copy()
+    orf_codon_table = st.session_state['orf_codon_table']
+
+    if CodonTable is None:
+        st.error('The ORF check requires Biopython. Please install it in your TTT environment: pip install biopython')
+        return
+
+    # Check each sequence
+    n_orfs = [count_clean_orfs(str(seq), orf_codon_table) for seq in df_taxon_table['Seq'].values.tolist()]
+    orf_found = ['Yes' if i > 0 else 'No' for i in n_orfs]
+
+    # Add the results as two new trait columns (before "Seq"); old results are replaced
+    df_taxon_table = df_taxon_table.drop(columns=['ORFs', 'ORF found'], errors='ignore')
+    seq_loc = df_taxon_table.columns.get_loc('Seq')
+    df_taxon_table.insert(seq_loc, 'ORFs', n_orfs)
+    df_taxon_table.insert(seq_loc + 1, 'ORF found', orf_found)
+
+    # Export (the active table is updated)
+    export_taxon_table(
+        table_display_name,
+        df_taxon_table,
+        st.session_state['df_metadata_table'],
+        '', st.session_state['TTT_tableformat']
+    )
+    st.session_state['df_taxon_table'] = df_taxon_table.copy()
+    species_loc = df_taxon_table.columns.tolist().index('Species')
+    st.session_state['df_traits_table'] = df_taxon_table.columns.tolist()[species_loc+1:df_taxon_table.columns.tolist().index('Seq')]
+
+    # Summary
+    n_hashes = len(n_orfs)
+    n_found = orf_found.count('Yes')
+    st.success(f'ORF check finished ({orf_codon_table}): {n_found} of {n_hashes} {st.session_state["TTT_hash"]} have at least one open reading frame. '
+               f'The columns "ORFs" and "ORF found" were added to the active table.')
+    summary_df = pd.DataFrame({'ORFs': [0, 1, 2, 3], st.session_state['TTT_hash']: [n_orfs.count(i) for i in [0, 1, 2, 3]]})
+    st.dataframe(summary_df, hide_index=True)
+    if n_found < n_hashes:
+        st.info(f'Tip: use "🛠️ Table Processing → Trait Filter" with the trait "ORF found" to remove {st.session_state["TTT_hash"]} without an open reading frame.')
+
 ########################################################################################################################
 # Sample Comparison
 
@@ -1648,7 +1784,11 @@ def venn_diagram():
     venn_display = st.session_state['venn_display']
     venn_weighted = st.session_state['venn_weighted']
 
-    venn_categories = [i for i in sorted(df_metadata_table[venn_metadata].unique()) if i != '']
+    venn_categories = [i for i in sorted(df_metadata_table[venn_metadata].unique(), key=str) if i != '']
+
+    if len(venn_categories) not in [2, 3]:
+        st.warning(f'Venn diagrams require 2 or 3 groups, but "{venn_metadata}" has {len(venn_categories)} group(s)!')
+        return
 
     if len(venn_categories) == 2:
         name_a = venn_categories[0]
@@ -1737,7 +1877,7 @@ def venn_diagram():
                 text.set_fontsize(st.session_state['TTT_fontsize'])
         if venn_taxon_level == 'Hash':
             venn_taxon_level = st.session_state['TTT_hash'][:-1]
-        plt.title(f"{venn_taxon_level} Overlap", fontsize=st.session_state['TTT_fontsize'])
+        plt.title(f"{venn_taxon_level} Overlap", fontsize=st.session_state['TTT_fontsize'], fontweight='bold')
         st.pyplot(fig)
 
         export_plot('Venn_diagrams', f'{name}_{venn_metadata}_{venn_taxon_level}', plt, 'matplot')
@@ -1857,7 +1997,8 @@ def venn_diagram():
 
         plt.title(
             f"{venn_taxon_level} Overlap",
-            fontsize=st.session_state['TTT_fontsize']
+            fontsize=st.session_state['TTT_fontsize'],
+            fontweight='bold'
         )
 
         st.pyplot(fig)
@@ -1869,6 +2010,95 @@ def venn_diagram():
             'matplot'
         )
 
+def upset_chart():
+
+    # Layout
+    fontsize = st.session_state['TTT_fontsize']
+    template = st.session_state['TTT_template']
+    TTT_color1 = st.session_state['TTT_color1']
+    scattersize = st.session_state['TTT_scattersize']
+
+    # Tables
+    name = st.session_state['table_display_name'].stem
+    df_taxon_table = st.session_state['df_taxon_table'].copy()
+    df_metadata_table = st.session_state['df_metadata_table'].copy()
+
+    # Options
+    upset_metadata = st.session_state['upset_metadata']
+    upset_taxon_level = st.session_state['upset_taxon_level']
+    upset_max_bars = st.session_state['upset_max_bars']
+    upset_min_size = st.session_state['upset_min_size']
+
+    upset_categories = [i for i in sorted(df_metadata_table[upset_metadata].unique(), key=str) if i != '']
+    if len(upset_categories) < 2:
+        st.warning(f'UpSet charts require at least 2 groups, but "{upset_metadata}" has {len(upset_categories)} group(s)!')
+        return
+
+    # Collect the taxa of each group (same as for the Venn diagram)
+    taxa_per_group = {}
+    for group in upset_categories:
+        samples = df_metadata_table[df_metadata_table[upset_metadata] == group]['Samples'].values.tolist()
+        sum_reads = df_taxon_table[samples].sum(axis=1)
+        taxa_per_group[group] = set([i for i in df_taxon_table[sum_reads != 0][upset_taxon_level].unique() if i != ''])
+
+    # Intersections: for each taxon, find the combination of groups it occurs in
+    all_taxa = sorted(set().union(*taxa_per_group.values()), key=str)
+    intersections = {}
+    for taxon in all_taxa:
+        combination = tuple([group for group in upset_categories if taxon in taxa_per_group[group]])
+        intersections.setdefault(combination, []).append(taxon)
+
+    # Results table (largest intersection first)
+    res = [[' & '.join(combination), len(combination), len(taxa), ', '.join([str(i) for i in taxa])] for combination, taxa in intersections.items()]
+    res_df = pd.DataFrame(res, columns=['Intersection', 'Number of groups', 'Number of taxa', 'Taxa'])
+    res_df = res_df.sort_values(['Number of taxa', 'Number of groups'], ascending=[False, True]).reset_index(drop=True)
+
+    # Only show the largest intersections
+    plot_df = res_df[res_df['Number of taxa'] >= upset_min_size].head(upset_max_bars)
+    if len(plot_df) == 0:
+        st.warning('No intersections left - please lower the minimum intersection size!')
+        return
+
+    ####################################################################################################
+    # Plot: bars on top, dot matrix below
+    from plotly.subplots import make_subplots
+    # the dot matrix grows with the number of groups (~30 px per group)
+    bars_height = 350
+    matrix_height = 30 * len(upset_categories)
+    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[bars_height, matrix_height], vertical_spacing=0.02)
+    x_values = list(range(len(plot_df)))
+
+    # Top: intersection sizes
+    fig.add_trace(go.Bar(x=x_values, y=plot_df['Number of taxa'], text=plot_df['Number of taxa'], textposition='outside', cliponaxis=False,
+                         marker_color=TTT_color1, hovertext=plot_df['Intersection'], showlegend=False), row=1, col=1)
+
+    # Bottom: grey dots = not included, colored dots + line = included
+    y_labels = [f'{group} ({len(taxa_per_group[group])})' for group in upset_categories]
+    for x, combination in zip(x_values, plot_df['Intersection'].values.tolist()):
+        groups = combination.split(' & ')
+        y_in = [y_labels[upset_categories.index(i)] for i in upset_categories if str(i) in groups]
+        y_out = [y_labels[upset_categories.index(i)] for i in upset_categories if str(i) not in groups]
+        fig.add_trace(go.Scatter(x=[x] * len(y_out), y=y_out, mode='markers', marker=dict(color='lightgrey', size=scattersize), showlegend=False, hoverinfo='skip'), row=2, col=1)
+        fig.add_trace(go.Scatter(x=[x] * len(y_in), y=y_in, mode='markers+lines', marker=dict(color=TTT_color1, size=scattersize), line=dict(color=TTT_color1, width=2), showlegend=False, hoverinfo='skip'), row=2, col=1)
+
+    # Layout
+    if upset_taxon_level == 'Hash':
+        upset_taxon_level = st.session_state['TTT_hash'][:-1]
+    fig.update_yaxes(title=f'{upset_taxon_level} (n)', rangemode='tozero', row=1, col=1)
+    fig.update_yaxes(categoryorder='array', categoryarray=y_labels[::-1], showgrid=False, dtick=1, row=2, col=1)
+    fig.update_xaxes(showticklabels=False, showgrid=False, row=2, col=1)
+    fig.update_xaxes(showticklabels=False, showgrid=False, row=1, col=1)
+    fig.update_layout(template=template, font_size=fontsize, title=f'{upset_taxon_level} Intersections ({upset_metadata})', bargap=0.3, height=bars_height + matrix_height + 150)
+    fig.update_yaxes(title_font=dict(size=fontsize), tickfont=dict(size=fontsize))
+
+    # Plot
+    TTT_plotly_style(fig)
+    st.plotly_chart(fig, config=st.session_state['TTT_config'])
+
+    # Export
+    export_plot('Venn_diagrams', f'{name}_{upset_metadata}_{upset_taxon_level}_upset', fig, 'plotly')
+    export_table('Venn_diagrams', f'{name}_{upset_metadata}_{upset_taxon_level}_upset', res_df, 'xlsx', False)
+
 ########################################################################################################################
 # Read Proportions
 
@@ -1878,30 +2108,46 @@ def readdist_diagram():
     fontsize = st.session_state['TTT_fontsize']
     template = st.session_state['TTT_template']
     showlegend = st.session_state['TTT_showlegend']
+    TTT_colorscale = st.session_state['TTT_colorscale']
+    TTT_colorsequence = st.session_state['TTT_colorsequence']
 
     # Tables
     name = st.session_state['table_display_name'].stem
     df_taxon_table = st.session_state['df_taxon_table'].copy()
 
     # Options
-    df_metadata_table = st.session_state['df_metadata_table'].copy()
     df_samples = st.session_state['df_samples'].copy()
     fig_color = st.session_state['readdist_color'] # color sequence or scale
     fig_mode = st.session_state['readdist_mode'] # relative or absolute reads
     fig_level = st.session_state['readdist_level'] # sample or metadata
     fig_taxon = st.session_state['readdist_taxon'] # taxonomic level
     fig_nan = st.session_state['readdist_nan'] # include or exclude
+    fig_other = st.session_state['readdist_other'] # lump taxa below X% into "Other" (0 = off)
 
     # Handle Metadata
     if fig_level != 'Samples':
         df_taxon_table, df_samples = concatenate_by_metadata(fig_level)
-    df_taxon_table_simple = simple_taxon_table(df_taxon_table)
 
     # Analysis
     if fig_nan == 'Exclude':
-        df_taxon_table_simple = df_taxon_table_simple[df_taxon_table_simple[fig_taxon] != '']
-    df_taxon_table_simple_s = (df_taxon_table_simple[[fig_taxon] + df_samples].groupby(fig_taxon, as_index=False).sum())
-    all_taxa = sorted(df_taxon_table_simple[fig_taxon].unique())[::-1]
+        df_taxon_table = df_taxon_table[df_taxon_table[fig_taxon] != '']
+    taxa = df_taxon_table[fig_taxon].replace('', 'Unassigned')
+
+    if fig_mode == 'Relative Reads' or fig_mode == 'Absolute Reads':
+        # sum of reads per taxon
+        df_data = df_taxon_table[df_samples].groupby(taxa).sum()
+    else:
+        # number of hashes per taxon
+        df_data = (df_taxon_table[df_samples] != 0).groupby(taxa).sum()
+
+    # Lump rare taxa into "Other"
+    df_data = lump_other(df_data, fig_other)
+
+    # Sort taxa (alphabetically, "Other" always on top of the bars)
+    all_taxa = sorted([i for i in df_data.index if i != 'Other'])[::-1]
+    if 'Other' in df_data.index:
+        all_taxa = all_taxa + ['Other']
+    df_data = df_data.loc[all_taxa]
 
     # Output Plot
     # Colors
@@ -1909,26 +2155,15 @@ def readdist_diagram():
         colors = get_colors_from_scale(TTT_colorscale, len(all_taxa))
     if fig_color == 'Color Sequence':
         colors = get_colors_from_sequence(TTT_colorsequence, len(all_taxa))
+    if 'Other' in all_taxa:
+        colors[-1] = 'lightgrey'
 
     fig = go.Figure()
-    if fig_mode == 'Relative Reads' or fig_mode == 'Absolute Reads':
-        res = []
-        for c, taxon in enumerate(all_taxa):
-            y_values = df_taxon_table_simple_s[df_taxon_table_simple_s[fig_taxon] == taxon][df_samples].values.tolist()[0]
-            x_values = df_samples
-            fig.add_trace(go.Bar(x=x_values, y=y_values, name=taxon, marker=dict(color=colors[c])))
-            res.append(y_values)
-    else:
-        res = []
-        for c, taxon in enumerate(all_taxa):
-            sub_df = df_taxon_table[df_taxon_table[fig_taxon] == taxon][df_samples]
-            y_values = [len([i for i in sub_df[sample].values.tolist() if i != 0]) for sample in df_samples]
-            x_values = df_samples
-            fig.add_trace(go.Bar(x=x_values, y=y_values, name=taxon, marker=dict(color=colors[c])))
-            res.append(y_values)
-    
-    df_data = pd.DataFrame(res, index=all_taxa, columns=x_values)
-    df_data_rel = df_data.div(df_data.sum(axis=0), axis=1) * 100
+    for c, taxon in enumerate(all_taxa):
+        y_values = df_data.loc[taxon].values.tolist()
+        fig.add_trace(go.Bar(x=df_samples, y=y_values, name=taxon, marker=dict(color=colors[c])))
+
+    df_data_rel = df_data.div(df_data.sum(axis=0).replace(0, np.nan), axis=1).fillna(0) * 100
 
     # Specific Layout
     if fig_taxon == 'Hash':
@@ -1937,7 +2172,7 @@ def readdist_diagram():
     fig.update_yaxes(title=fig_mode)
     if fig_mode == 'Relative Reads':
         fig.update_layout(barnorm="percent")
-    fig.update_layout(title='Distribution of Reads', barmode="stack")
+    fig.update_layout(title='Distribution of Reads', barmode="stack", legend_traceorder="reversed")
 
     # Default Layout
     fig.update_yaxes(title_font=dict(size=fontsize), tickfont=dict(size=fontsize))
@@ -1945,11 +2180,13 @@ def readdist_diagram():
     fig.update_layout(template=template, font_size=fontsize, showlegend=showlegend)
 
     # Plot
+    TTT_plotly_style(fig, y_axis='percent' if fig_mode == 'Relative Reads' else 'zero')
     st.plotly_chart(fig, config=st.session_state['TTT_config'])
 
     # Export
-    export_plot("Read_proportions", f"{name}_{fig_mode}_{fig_level}_{fig_taxon}", fig, "plotly")
-    export_table("Read_proportions", f"{name}_{fig_mode}_{fig_level}_{fig_taxon}", df_data_rel, "xlsx", True)
+    other_suffix = f'_other{fig_other}' if fig_other > 0 else ''
+    export_plot("Read_proportions", f"{name}_{fig_mode}_{fig_level}_{fig_taxon}{other_suffix}", fig, "plotly")
+    export_table("Read_proportions", f"{name}_{fig_mode}_{fig_level}_{fig_taxon}{other_suffix}", df_data_rel, "xlsx", True)
 
 def read_hash_autocorrelation():
 
@@ -1969,15 +2206,11 @@ def read_hash_autocorrelation():
     df_samples = st.session_state['df_samples']
     TTT_hash = st.session_state['TTT_hash']
 
+    TTT_color2 = st.session_state['TTT_color2']
+
     # Per Sample
-    x_values = []
-    y_values = []
-    for sample in df_samples:
-        sub_df = df_taxon_table[sample]
-        n_ESVs = len([i for i in sub_df.values.tolist() if i != 0])
-        n_reads = sub_df.sum()
-        x_values.append(n_reads)
-        y_values.append(n_ESVs)
+    x_values = df_taxon_table[df_samples].sum().tolist() # reads
+    y_values = (df_taxon_table[df_samples] != 0).sum().tolist() # hashes
 
     fig = go.Figure()
 
@@ -2006,6 +2239,7 @@ def read_hash_autocorrelation():
     fig.update_layout(template=template, font_size=fontsize, showlegend=showlegend, title=title)
 
     # Plot
+    TTT_plotly_style(fig)
     st.plotly_chart(fig, config=st.session_state['TTT_config'])
 
     # Export
@@ -2043,18 +2277,17 @@ def read_rarefaction():
     # Drop NaN
     df_taxon_table_simple = df_taxon_table_simple[df_taxon_table_simple[fig_taxon] != '']
 
+    rng = np.random.default_rng()
     rarefaction_res = {}
     for sample in stqdm(df_samples, desc="Calculating Rarefaction Curves"):
-        # Collect relevant data
+        # Collect relevant data: reads per taxon
         read_df = df_taxon_table_simple[[sample, fig_taxon]].copy()
         read_df = read_df[read_df[sample] != 0]
-        max_taxa = read_df[fig_taxon].nunique()
-        total_reads = read_df[sample].sum()
+        reads_per_taxon = read_df.groupby(fig_taxon)[sample].sum().to_numpy().astype(np.int64)
+        max_taxa = len(reads_per_taxon)
+        total_reads = reads_per_taxon.sum()
 
-        # Expand reads into list for subsampling
-        read_list = pd.Series(np.repeat(read_df[fig_taxon].to_list(), read_df[sample].to_list()))
-
-        # Random Subsampling
+        # Random Subsampling (draw reads without replacement and count the detected taxa)
         x_values = []
         y_values = []
         stdev_values = []
@@ -2062,25 +2295,24 @@ def read_rarefaction():
 
         reads_pool = 0
         for subset in range(0, read_rarefaction_splits+1):
-            x_res = []
+            n_reads = min(math.ceil(reads_pool), total_reads)
             y_res = []
             for rep in range(0, read_rarefaction_reps):
-                try:
-                    sub_sample = read_list.sample(n=math.ceil(reads_pool))
-                    n_taxa = len(set(sub_sample))
-                except:
-                    n_taxa = max_taxa
+                if max_taxa == 0:
+                    n_taxa = 0
+                else:
+                    sub_sample = rng.multivariate_hypergeometric(reads_per_taxon, n_reads)
+                    n_taxa = np.count_nonzero(sub_sample)
                 if fig_display == 'Relative':
                     if max_taxa == 0:
                         n_taxa = 0
                     else:
                         n_taxa = n_taxa / max_taxa * 100
-                x_res.append(math.ceil(reads_pool))
                 y_res.append(n_taxa)
             # collect results
             avg_taxa = np.mean(y_res)
             stdev = np.std(y_res)
-            x_values.append(math.ceil(reads_pool))
+            x_values.append(n_reads)
             y_values.append(avg_taxa)
             stdev_values.append(stdev)
             reads_pool += sub_sample_size
@@ -2107,7 +2339,7 @@ def read_rarefaction():
         c+=1
 
     if fig_display == 'Relative':
-        fig.update_yaxes(range=(0,101), title=f'{fig_taxon} (%)')
+        fig.update_yaxes(title=f'{fig_taxon} (%)')
     else:
         fig.update_yaxes(rangemode='tozero', title=fig_taxon)
 
@@ -2117,6 +2349,7 @@ def read_rarefaction():
     fig.update_layout(template=template, font_size=fontsize, showlegend=showlegend)
 
     # Plot
+    TTT_plotly_style(fig, f'Read-based rarefaction ({fig_taxon})', y_axis='percent' if fig_display == 'Relative' else 'zero')
     st.plotly_chart(fig, config=st.session_state['TTT_config'])
 
     # Export
@@ -2175,42 +2408,34 @@ def alphadiv_diagram():
     if fig_nan == 'Exclude':
         df_taxon_table_simple = df_taxon_table_simple[df_taxon_table_simple[fig_taxon] != '']
 
-    # calculate y-values
+    # calculate y-values (vectorised: one groupby instead of looping over all taxa and samples)
     all_taxa = sorted(df_taxon_table_simple[fig_taxon].unique())
+    taxa = df_taxon_table_simple[fig_taxon]
+    hashes_per_taxon = (df_taxon_table_simple[df_samples] != 0).groupby(taxa).sum().reindex(all_taxa) # number of hashes per taxon and sample
+    reads_per_taxon = df_taxon_table_simple[df_samples].groupby(taxa).sum().reindex(all_taxa) # reads per taxon and sample
     res = {}
     counts_dict = {}
     if fig_measure == 'Richness':
         for sample in df_samples:
-            sub_df = df_taxon_table_simple[[fig_taxon, sample]]
-            counts = sub_df[sub_df[sample] != 0][fig_taxon].nunique()
-            res[sample] = counts
-            counts = [len(sub_df[(sub_df[fig_taxon] == i) & (sub_df[sample] != 0)]) for i in all_taxa]
+            counts = hashes_per_taxon[sample].values.tolist()
+            res[sample] = np.count_nonzero(counts)
             counts_dict[sample] = counts # here we must provide an alternative df
     else:
         if fig_mode == 'Rel. Reads':
-            for sample in df_samples:
-                sub_df = df_taxon_table_simple[[fig_taxon, sample]]
-                total_reads = sub_df[sample].sum()
-                counts = [sub_df[sub_df[fig_taxon] == i][sample].sum() / total_reads * 100 for i in all_taxa]
-                counts_dict[sample] = counts
-                if fig_measure == 'Heip Evenness':
-                    res[sample] = heip_e(counts)
-                elif fig_measure == 'Pielou Evenness':
-                    res[sample] = pielou_e(counts)
-                else:
-                    res[sample] = shannon(counts)
+            rel_reads_per_taxon = reads_per_taxon.div(reads_per_taxon.sum(axis=0), axis=1) * 100
+            values_per_taxon = rel_reads_per_taxon
         else:
             # Haplotype Richness
-            for sample in df_samples:
-                sub_df = df_taxon_table_simple[[fig_taxon, sample]]
-                counts = [len(sub_df[(sub_df[fig_taxon] == i) & (sub_df[sample] != 0)]) for i in all_taxa]
-                counts_dict[sample] = counts
-                if fig_measure == 'Heip Evenness':
-                    res[sample] = heip_e(counts)
-                elif fig_measure == 'Pielou Evenness':
-                    res[sample] = pielou_e(counts)
-                else:
-                    res[sample] = shannon(counts)
+            values_per_taxon = hashes_per_taxon
+        for sample in df_samples:
+            counts = values_per_taxon[sample].values.tolist()
+            counts_dict[sample] = counts
+            if fig_measure == 'Heip Evenness':
+                res[sample] = heip_e(counts)
+            elif fig_measure == 'Pielou Evenness':
+                res[sample] = pielou_e(counts)
+            else:
+                res[sample] = shannon(counts)
 
     df1 = pd.DataFrame(counts_dict.values(), index=counts_dict.keys(), columns=all_taxa).transpose()
     df2 = pd.DataFrame(res.values(), index=res.keys(), columns=[fig_measure])
@@ -2255,6 +2480,7 @@ def alphadiv_diagram():
         fig.update_layout(template=template, font_size=fontsize, showlegend=showlegend)
 
         # Plot
+        TTT_plotly_style(fig, f'{fig_measure} ({fig_taxon})', y_axis='fraction' if fig_measure in ['Heip Evenness', 'Pielou Evenness'] else 'zero')
         st.plotly_chart(fig, config=st.session_state['TTT_config'])
 
         # Export
@@ -2274,7 +2500,7 @@ def alphadiv_diagram():
             fig.update_yaxes(title=f"{fig_taxon} {fig_measure}")
         else:
             fig.update_yaxes(title=f"{st.session_state['tax_level_plurals'][fig_taxon]} {fig_measure}")
-        if fig_measure == 'Heip Evenness':
+        if fig_measure == 'Heip Evenness' or fig_measure == 'Pielou Evenness':
             fig.update_yaxes(range=(0,1.1))
         else:
             fig.update_yaxes(rangemode='tozero')
@@ -2292,6 +2518,7 @@ def alphadiv_diagram():
         fig.update_layout(template=template, font_size=fontsize, showlegend=False)
 
         # Plot
+        TTT_plotly_style(fig, f'{fig_measure} ({fig_taxon})', y_axis='fraction' if fig_measure in ['Heip Evenness', 'Pielou Evenness'] else 'zero')
         st.plotly_chart(fig, config=st.session_state['TTT_config'])
 
         # Export
@@ -2332,7 +2559,7 @@ def alphadiv_diagram():
             fig.update_yaxes(title=f"{fig_taxon} {fig_measure}")
         else:
             fig.update_yaxes(title=f"{st.session_state['tax_level_plurals'][fig_taxon]} {fig_measure}")
-        if fig_measure == 'Heip Evenness':
+        if fig_measure == 'Heip Evenness' or fig_measure == 'Pielou Evenness':
             fig.update_yaxes(range=(0,1.05))
         else:
             fig.update_yaxes(rangemode='tozero')
@@ -2350,6 +2577,7 @@ def alphadiv_diagram():
         fig.update_layout(template=template, font_size=fontsize, showlegend=showlegend)
 
         # Plot
+        TTT_plotly_style(fig, f'{fig_measure} ({fig_taxon})', y_axis='fraction' if fig_measure in ['Heip Evenness', 'Pielou Evenness'] else 'zero')
         st.plotly_chart(fig, config=st.session_state['TTT_config'])
 
         # Export
@@ -2430,7 +2658,7 @@ def pycircos_plot():
         heatmap_track.axis()
         vmax = max(max(matrix))
         heatmap_track.heatmap(matrix, cmap=cmap, vmin=0, vmax=vmax)
-        heatmap_track.xticks(x, labels=t, label_orientation='vertical', label_size=fontsize)
+        heatmap_track.xticks(x, labels=t, label_orientation='vertical', label_size=fontsize, text_kws={'style': 'italic'} if fig_taxon1 in ['Genus', 'Species'] else None)
 
         # Add labels in between  -> Species
         y = res[sector.name]['Richness'].values.tolist()
@@ -2465,6 +2693,7 @@ def pycircos_plot():
     w = st.session_state['TTT_height'] / 100
     h = width=st.session_state['TTT_width'] / 100
     fig = circos.plotfig(figsize=(h, w))
+    fig.suptitle(f'{fig_taxon0} → {fig_taxon1} ({fig_taxon2} richness, reads %)', fontsize=fontsize, fontweight='bold')
     st.pyplot(fig)
 
     # Export
@@ -2480,6 +2709,21 @@ def pycircos_plot():
 
 ########################################################################################################################
 # Beta Diversity
+
+def calculate_distance_matrix(df_taxon_table_simple_s, df_samples, mode):
+    # samples x samples distance matrix (pdist is much faster than looping over all sample pairs)
+    data = df_taxon_table_simple_s[df_samples].T.to_numpy(dtype=float)
+    if mode == 'Jaccard (qualitative)':
+        matrix = squareform(pdist(data != 0, metric='jaccard'))
+    else:
+        matrix = squareform(pdist(data, metric='braycurtis'))
+
+    # Samples without reads (at this taxonomic level) have no defined distance -> 0 between two empty samples
+    empty_samples = [sample for sample, values in zip(df_samples, data) if values.sum() == 0]
+    if empty_samples != []:
+        st.warning(f'{len(empty_samples)} sample(s) have no reads at this taxonomic level: {", ".join(empty_samples[:5])}. Consider removing them (Table Processing → Sample Filter).')
+    matrix = np.nan_to_num(matrix, nan=0.0)
+    return pd.DataFrame(matrix, columns=df_samples, index=df_samples)
 
 def beta_diversity_matrix():
 
@@ -2516,36 +2760,11 @@ def beta_diversity_matrix():
         df_taxon_table_simple = df_taxon_table_simple[df_taxon_table_simple[fig_taxon] != '']
 
     df_taxon_table_simple_s = (df_taxon_table_simple[[fig_taxon] + df_samples].groupby(fig_taxon, as_index=False).sum())
-    richness_list = {i:df_taxon_table_simple_s[i].values.tolist() for i in df_samples}
-
-    matrix = []
-    if fig_mode == 'Jaccard (qualitative)':
-        for sample1 in df_samples:
-            row = []
-            v1 = [1 if i !=0 else 0 for i in richness_list[sample1]]
-            for sample2 in df_samples:
-                v2 = [1 if i !=0 else 0 for i in richness_list[sample2]]
-                if fig_measure == 'Similarity':
-                    d = 1-distance.jaccard(v1, v2)
-                else:
-                    d = distance.jaccard(v1, v2)
-                row.append(d)
-            matrix.append(row)
-    else:
-        for sample1 in df_samples:
-            row = []
-            v1 = richness_list[sample1]
-            for sample2 in df_samples:
-                v2 = richness_list[sample2]
-                if fig_measure == 'Similarity':
-                    d = 1-distance.jaccard(v1, v2)
-                else:
-                    d = distance.braycurtis(v1, v2)
-                row.append(d)
-            matrix.append(row)
 
     # Output Table
-    df = pd.DataFrame(matrix, columns=df_samples, index=df_samples)
+    df = calculate_distance_matrix(df_taxon_table_simple_s, df_samples, fig_mode)
+    if fig_measure == 'Similarity':
+        df = 1 - df
     df = df.round(2)
 
     # Output Plot
@@ -2564,6 +2783,7 @@ def beta_diversity_matrix():
     fig.update_layout(template=template, font_size=fontsize, showlegend=showlegend)
 
     # Plot
+    TTT_plotly_style(fig, f'{fig_mode} {fig_measure} ({fig_taxon})', y_axis='keep')
     st.plotly_chart(fig, config=st.session_state['TTT_config'])
 
     # Export
@@ -2582,7 +2802,7 @@ def draw_outlines(fig, x_values, y_values, metadata, color):
         y_plane.append(y_values[hull.vertices[0]])
 
         ## draw the outline
-        fig.add_trace(go.Scatter(x=x_plane, y=y_plane, mode='lines', name=metadata, marker_color=color, fill='toself'))
+        fig.add_trace(go.Scatter(x=x_plane, y=y_plane, mode='lines', name=metadata, marker_color=color, fill='toself', showlegend=False))
     except:
         pass
 
@@ -2611,37 +2831,19 @@ def pcoa_calculation():
         df_taxon_table_simple = simple_taxon_table(df_taxon_table)
     df_taxon_table_simple = df_taxon_table_simple[df_taxon_table_simple[fig_taxon] != '']
     df_taxon_table_simple_s = (df_taxon_table_simple[[fig_taxon] + df_samples].groupby(fig_taxon, as_index=False).sum())
-    richness_list = {i:df_taxon_table_simple_s[i].values.tolist() for i in df_samples}
-
-    matrix = []
-    if fig_mode == 'Jaccard (qualitative)':
-        for sample1 in df_samples:
-            row = []
-            v1 = [1 if i !=0 else 0 for i in richness_list[sample1]]
-            for sample2 in df_samples:
-                v2 = [1 if i !=0 else 0 for i in richness_list[sample2]]
-                d = distance.jaccard(v1, v2)
-                row.append(d)
-            matrix.append(row)
-    else:
-        for sample1 in df_samples:
-            row = []
-            v1 = richness_list[sample1]
-            for sample2 in df_samples:
-                v2 = richness_list[sample2]
-                d = distance.braycurtis(v1, v2)
-                row.append(d)
-            matrix.append(row)
 
     # Output Table
-    distance_matrix_df = pd.DataFrame(matrix, columns=df_samples, index=df_samples)
+    distance_matrix_df = calculate_distance_matrix(df_taxon_table_simple_s, df_samples, fig_mode)
 
     # Calculate pcoa
-    pcoa_res = pcoa(distance_matrix_df)
+    with st.spinner('Calculating the PCoA...'):
+        pcoa_res = pcoa(distance_matrix_df)
 
     # Collect expained variance
     pcoa_explained_variance_df = pd.DataFrame(pcoa_res.proportion_explained, columns=['explained_variance']) * 100
-    pcoa_explained_variance_df = pcoa_explained_variance_df[pcoa_explained_variance_df['explained_variance'] > 1]
+    # keep PC axes with >1% explained variance (but always at least 3 axes for plotting)
+    keep_axes = (pcoa_explained_variance_df['explained_variance'] > 1) | (np.arange(len(pcoa_explained_variance_df)) < 3)
+    pcoa_explained_variance_df = pcoa_explained_variance_df[keep_axes]
 
     # Collect values and already filter for PC axes with >1% explained variance
     pcoa_df = pd.DataFrame(pcoa_res.samples)
@@ -2674,8 +2876,11 @@ def pcoa_plot():
     pcoa_y = st.session_state['pcoa_y']
     pcoa_z = st.session_state['pcoa_z']
     pcoa_level = st.session_state['pcoa_level']
+    pcoa_groups = st.session_state['pcoa_groups']
     df_metadata_table = st.session_state['df_metadata_table']
-    sample_categories = [i for i in df_metadata_table[pcoa_level].values.tolist() if i != '']
+    # metadata in the same order as the samples of the PCoA (samples without metadata were already removed)
+    sample_categories = metadata_for_samples(df_metadata_table, df_samples, pcoa_level)
+    sorted_categories = sorted(set(sample_categories), key=str)
 
     # ANOSIM
     if pcoa_level != 'Samples':
@@ -2692,23 +2897,22 @@ def pcoa_plot():
     except:
         title = f'ANOSIM not calculated'
 
+    pcoa_df = pcoa_df.copy()
     color_mode = st.session_state['pcoa_color']
     if pcoa_level == 'Samples':
         color_mode = 'Single Color'
+    pcoa_df['Group'] = sample_categories
     if color_mode == 'Color scale':
-        colors = get_colors_from_scale(st.session_state['TTT_colorscale'], len(set(sample_categories)))
-        pcoa_df['Group'] = [i for i in df_metadata_table[pcoa_level].values.tolist() if i != '']
-        group_colors = {j: colors[i] for i, j in enumerate(set(sample_categories))}
+        colors = get_colors_from_scale(st.session_state['TTT_colorscale'], len(sorted_categories))
+        group_colors = {j: colors[i] for i, j in enumerate(sorted_categories)}
         pcoa_df['Colors'] = [group_colors[i] for i in pcoa_df['Group'].values]
     elif color_mode == 'Color sequence':
-        colors = get_colors_from_sequence(st.session_state['TTT_colorsequence'], len(set(sample_categories)))
-        pcoa_df['Group'] = [i for i in df_metadata_table[pcoa_level].values.tolist() if i != '']
-        group_colors = {j: colors[i] for i, j in enumerate(set(sample_categories))}
+        colors = get_colors_from_sequence(st.session_state['TTT_colorsequence'], len(sorted_categories))
+        group_colors = {j: colors[i] for i, j in enumerate(sorted_categories)}
         pcoa_df['Colors'] = [group_colors[i] for i in pcoa_df['Group'].values]
     else:
         colors = [st.session_state['TTT_color1']] * len(df_samples)
         pcoa_df['Colors'] = colors
-        pcoa_df['Group'] = [i for i in df_metadata_table[pcoa_level].values.tolist() if i != '']
 
     if pcoa_z == 'None':
         x_title = pcoa_explained_variance_dict[pcoa_x]
@@ -2759,9 +2963,35 @@ def pcoa_plot():
                           xaxis_tickfont=dict(size=fontsize))
 
         # Plot
+        TTT_plotly_style(fig, y_axis='keep')
         st.plotly_chart(fig, config=st.session_state['TTT_config'])
-        export_plot("Beta_diversity", f"{name}_{fig_mode}_{fig_taxon}", fig, "plotly")
-        export_table("Beta_diversity", f"{name}_{fig_mode}_{fig_taxon}", pcoa_df, "xlsx")
+        export_plot("Beta_diversity", f"{name}_{fig_mode}_{fig_taxon}_PCoA", fig, "plotly")
+        export_table("Beta_diversity", f"{name}_{fig_mode}_{fig_taxon}_PCoA", pcoa_df, "xlsx", True)
+
+    else:
+        # 3D PCoA
+        x_title = pcoa_explained_variance_dict[pcoa_x]
+        y_title = pcoa_explained_variance_dict[pcoa_y]
+        z_title = pcoa_explained_variance_dict[pcoa_z]
+
+        fig = go.Figure()
+
+        for metadata in pcoa_df['Group'].unique():
+            sub_df = pcoa_df.loc[pcoa_df['Group'] == metadata]
+            fig.add_trace(go.Scatter3d(x=sub_df[x_title], y=sub_df[y_title], z=sub_df[z_title], text=list(sub_df.index), marker_color=sub_df['Colors'].values.tolist(), marker=dict(size=scattersize), name=metadata, mode='markers'))
+
+        # Update layout
+        fig.update_layout(title=title,
+                          template=template,
+                          font_size=fontsize,
+                          showlegend=showlegend,
+                          scene=dict(xaxis_title=pcoa_x, yaxis_title=pcoa_y, zaxis_title=pcoa_z))
+
+        # Plot
+        TTT_plotly_style(fig, y_axis='keep')
+        st.plotly_chart(fig, config=st.session_state['TTT_config'])
+        export_plot("Beta_diversity", f"{name}_{fig_mode}_{fig_taxon}_PCoA3D", fig, "plotly")
+        export_table("Beta_diversity", f"{name}_{fig_mode}_{fig_taxon}_PCoA3D", pcoa_df, "xlsx", True)
 
 def nmds_calculation():
 
@@ -2789,41 +3019,25 @@ def nmds_calculation():
         df_taxon_table_simple = simple_taxon_table(df_taxon_table)
     df_taxon_table_simple = df_taxon_table_simple[df_taxon_table_simple[fig_taxon] != '']
     df_taxon_table_simple_s = (df_taxon_table_simple[[fig_taxon] + df_samples].groupby(fig_taxon, as_index=False).sum())
-    richness_list = {i:df_taxon_table_simple_s[i].values.tolist() for i in df_samples}
-
-    matrix = []
-    if fig_mode == 'Jaccard (qualitative)':
-        for sample1 in df_samples:
-            row = []
-            v1 = [1 if i !=0 else 0 for i in richness_list[sample1]]
-            for sample2 in df_samples:
-                v2 = [1 if i !=0 else 0 for i in richness_list[sample2]]
-                d = distance.jaccard(v1, v2)
-                row.append(d)
-            matrix.append(row)
-    else:
-        for sample1 in df_samples:
-            row = []
-            v1 = richness_list[sample1]
-            for sample2 in df_samples:
-                v2 = richness_list[sample2]
-                d = distance.braycurtis(v1, v2)
-                row.append(d)
-            matrix.append(row)
 
     # Output Table
-    distance_matrix_df = pd.DataFrame(matrix, columns=df_samples, index=df_samples)
+    distance_matrix_df = calculate_distance_matrix(df_taxon_table_simple_s, df_samples, fig_mode)
 
     # Calculate pcoa
-    nmds = MDS(
-        n_components=nmds_axes,
-        metric=False,
-        dissimilarity="precomputed",
-        random_state=42,
-        n_init=10,
-        max_iter=3000)
+    # non-metric MDS (newer scikit-learn versions use different parameter names)
+    import inspect
+    if 'metric_mds' in inspect.signature(MDS.__init__).parameters:
+        nmds = MDS(n_components=nmds_axes, metric_mds=False, metric='precomputed', init='random', random_state=42, n_init=10, max_iter=3000)
+    else:
+        nmds = MDS(n_components=nmds_axes, metric=False, dissimilarity='precomputed', random_state=42, n_init=10, max_iter=3000)
 
-    coords = nmds.fit_transform(distance_matrix_df.values)
+    # Samples with identical composition (distance 0) make the NMDS fail -> tiny distance instead of 0
+    distances = distance_matrix_df.values.copy()
+    off_diagonal = ~np.eye(len(distances), dtype=bool)
+    distances[off_diagonal & (distances == 0)] = 1e-6
+
+    with st.spinner('Calculating the NMDS (this can take a while for many samples)...'):
+        coords = nmds.fit_transform(distances)
     if nmds_axes == 2:
         nmds_df = pd.DataFrame(coords, index=df_samples, columns=["NMDS1", "NMDS2"])
     else:
@@ -2852,29 +3066,31 @@ def nmds_plot():
     nmds_stress = st.session_state['nmds_stress']
 
     df_samples = nmds_df.index.tolist()
+    nmds_groups = st.session_state['nmds_groups']
     df_metadata_table = st.session_state['df_metadata_table']
-    sample_categories = [i for i in df_metadata_table[nmds_level].values.tolist() if i != '']
+    # metadata in the same order as the samples of the NMDS (samples without metadata were already removed)
+    sample_categories = metadata_for_samples(df_metadata_table, df_samples, nmds_level)
+    sorted_categories = sorted(set(sample_categories), key=str)
 
     # Create a title
     title = f'Stress: {nmds_stress:.3}'
 
+    nmds_df = nmds_df.copy()
     color_mode = st.session_state['nmds_color']
     if nmds_level == 'Samples':
         color_mode = 'Single Color'
+    nmds_df['Group'] = sample_categories
     if color_mode == 'Color scale':
-        colors = get_colors_from_scale(st.session_state['TTT_colorscale'], len(set(sample_categories)))
-        nmds_df['Group'] = [i for i in df_metadata_table[nmds_level].values.tolist() if i != '']
-        group_colors = {j: colors[i] for i, j in enumerate(set(sample_categories))}
+        colors = get_colors_from_scale(st.session_state['TTT_colorscale'], len(sorted_categories))
+        group_colors = {j: colors[i] for i, j in enumerate(sorted_categories)}
         nmds_df['Colors'] = [group_colors[i] for i in nmds_df['Group'].values]
     elif color_mode == 'Color sequence':
-        colors = get_colors_from_sequence(st.session_state['TTT_colorsequence'], len(set(sample_categories)))
-        nmds_df['Group'] = [i for i in df_metadata_table[nmds_level].values.tolist() if i != '']
-        group_colors = {j: colors[i] for i, j in enumerate(set(sample_categories))}
+        colors = get_colors_from_sequence(st.session_state['TTT_colorsequence'], len(sorted_categories))
+        group_colors = {j: colors[i] for i, j in enumerate(sorted_categories)}
         nmds_df['Colors'] = [group_colors[i] for i in nmds_df['Group'].values]
     else:
         colors = [st.session_state['TTT_color1']] * len(df_samples)
         nmds_df['Colors'] = colors
-        nmds_df['Group'] = [i for i in df_metadata_table[nmds_level].values.tolist() if i != '']
 
     if nmds_axes == 2:
         x_title = 'NMDS1'
@@ -2925,9 +3141,10 @@ def nmds_plot():
                           xaxis_tickfont=dict(size=fontsize))
 
         # Plot
+        TTT_plotly_style(fig, y_axis='keep')
         st.plotly_chart(fig, config=st.session_state['TTT_config'])
-        export_plot("Beta_diversity", f"{name}_{fig_mode}_{fig_taxon}", fig, "plotly")
-        export_table("Beta_diversity", f"{name}_{fig_mode}_{fig_taxon}", nmds_df, "xlsx")
+        export_plot("Beta_diversity", f"{name}_{fig_mode}_{fig_taxon}_NMDS", fig, "plotly")
+        export_table("Beta_diversity", f"{name}_{fig_mode}_{fig_taxon}_NMDS", nmds_df, "xlsx", True)
 
     else:
         x_title = 'NMDS1'
@@ -2948,21 +3165,373 @@ def nmds_plot():
             fig.add_trace(go.Scatter3d(x=x_values, y=y_values, z=z_values, text=text_values, marker_color=colors, marker=dict(size=scattersize), name=metadata, mode='markers'))
 
         # Update layout
-        fig.update_xaxes(title=x_title)
-        fig.update_yaxes(title=y_title)
         fig.update_layout(title=title,
                           template=template,
                           font_size=fontsize,
                           showlegend=showlegend,
-                          yaxis_title_font=dict(size=fontsize),
-                          yaxis_tickfont=dict(size=fontsize),
-                          xaxis_title_font=dict(size=fontsize),
-                          xaxis_tickfont=dict(size=fontsize))
+                          scene=dict(xaxis_title=x_title, yaxis_title=y_title, zaxis_title=z_title))
 
         # Plot
+        TTT_plotly_style(fig, y_axis='keep')
         st.plotly_chart(fig, config=st.session_state['TTT_config'])
-        export_plot("Beta_diversity", f"{name}_{fig_mode}_{fig_taxon}", fig, "plotly")
-        export_table("Beta_diversity", f"{name}_{fig_mode}_{fig_taxon}", nmds_df, "xlsx")
+        export_plot("Beta_diversity", f"{name}_{fig_mode}_{fig_taxon}_NMDS3D", fig, "plotly")
+        export_table("Beta_diversity", f"{name}_{fig_mode}_{fig_taxon}_NMDS3D", nmds_df, "xlsx", True)
+
+########################################################################################################################
+# Nestedness and Turnover
+
+def jaccard_turnover_nestedness(s1, s2):
+    # s1, s2: presence/absence (1/0) of all taxa in two samples
+
+    ## calculate jaccard distance
+    jaccard_d = distance.jaccard(s1, s2)
+
+    ## calculate number of shared and exclusive taxa
+    s1 = np.array(s1) != 0
+    s2 = np.array(s2) != 0
+    a = np.sum(s1 & s2) # shared
+    b = np.sum(s1 & ~s2) # only s1
+    c = np.sum(~s1 & s2) # only s2
+
+    # not defined if no taxa are shared and one sample is empty (or both samples are empty)
+    if a + 2*min([b,c]) == 0:
+        return [jaccard_d, np.nan, np.nan]
+
+    turnover = 2*min([b,c]) / (a + 2*min([b,c]))
+    nestedness = ((abs(b -c)) / (a+b+c)) * a / ( a + 2*min([b,c]))
+
+    return [jaccard_d, turnover, nestedness]
+
+def nestedness_turnover():
+
+    # Layout
+    fontsize = st.session_state['TTT_fontsize']
+    template = st.session_state['TTT_template']
+    showlegend = st.session_state['TTT_showlegend']
+    linewidth = st.session_state['TTT_linewidth']
+    scattersize = st.session_state['TTT_scattersize']
+    colors = [st.session_state['TTT_color1'], st.session_state['TTT_color2'], st.session_state['TTT_color3']]
+
+    # Tables
+    name = st.session_state['table_display_name'].stem
+    df_taxon_table = st.session_state['df_taxon_table'].copy()
+    df_samples = st.session_state['df_samples'].copy()
+
+    # Options
+    fig_level = st.session_state['nt_level'] # sample or metadata
+    fig_taxon = st.session_state['nt_taxon'] # taxonomic level
+    fig_mode = st.session_state['nt_mode'] # starting point, adjacent, all pairwise
+
+    # Handle Metadata
+    if fig_level != 'Samples':
+        df_taxon_table, df_samples = concatenate_by_metadata(fig_level)
+
+    # Presence/absence per taxon (missing taxonomy is excluded)
+    df_taxon_table = df_taxon_table[df_taxon_table[fig_taxon] != '']
+    df_grouped = df_taxon_table.groupby(fig_taxon)[df_samples].sum()
+    df_pa = (df_grouped > 0).astype(int)
+    samples = df_samples
+
+    if len(samples) < 3:
+        st.warning('Please select at least 3 samples/groups!')
+        return
+
+    ## v1
+    # comparison of the first sample to all other samples
+    v1_list = []
+    v1_rows = []
+    for sample in samples[1:]:
+        s1 = df_pa[samples[0]].values
+        s2 = df_pa[sample].values
+        j, t, n = jaccard_turnover_nestedness(s1, s2)
+        v1_list.append([j, t, n])
+        v1_rows.append(f'{samples[0]} - {sample}')
+
+    df1 = pd.DataFrame(v1_list, index=v1_rows, columns=['Jaccard distance', 'Turnover', 'Nestedness'])
+
+    ## v2
+    # comparison of all adjacent samples
+    v2_list = []
+    v2_rows = []
+    for prev_sample, sample in zip(samples[:-1], samples[1:]):
+        s1 = df_pa[prev_sample].values
+        s2 = df_pa[sample].values
+        j, t, n = jaccard_turnover_nestedness(s1, s2)
+        v2_list.append([j, t, n])
+        v2_rows.append(f'{prev_sample} - {sample}')
+
+    df2 = pd.DataFrame(v2_list, index=v2_rows, columns=['Jaccard distance', 'Turnover', 'Nestedness'])
+
+    ## v3
+    # pairwise comparison of all samples
+    jaccard_list, turnover_list, nestedness_list = [], [], []
+    for sample_1 in stqdm(samples, desc='Pairwise comparisons'):
+        sample_jaccard = []
+        sample_turnover = []
+        sample_nestedness = []
+        for sample_2 in samples:
+            j, t, n = jaccard_turnover_nestedness(df_pa[sample_1].values, df_pa[sample_2].values)
+            sample_jaccard.append(j)
+            sample_turnover.append(t)
+            sample_nestedness.append(n)
+        jaccard_list.append(sample_jaccard)
+        turnover_list.append(sample_turnover)
+        nestedness_list.append(sample_nestedness)
+
+    df3_jaccard = pd.DataFrame(jaccard_list, index=samples, columns=samples)
+    df3_turnover = pd.DataFrame(turnover_list, index=samples, columns=samples)
+    df3_nestedness = pd.DataFrame(nestedness_list, index=samples, columns=samples)
+
+    ## mean and stdev of all pairwise comparisons (each pair only once, without comparing a sample to itself)
+    upper = np.triu(np.ones((len(samples), len(samples)), dtype=bool), k=1)
+    summary = []
+    for measure, df in zip(['Jaccard distance', 'Turnover', 'Nestedness'], [df3_jaccard, df3_turnover, df3_nestedness]):
+        values = df.values[upper]
+        values = values[~np.isnan(values)]
+        summary.append([measure, round(np.mean(values), 2), round(np.std(values, ddof=1), 2)])
+    summary_df = pd.DataFrame(summary, columns=['Measure', 'Mean', 'SD'])
+
+    ####################################################################################################
+    # Plot
+    fig = go.Figure()
+    if fig_mode == 'Starting point' or fig_mode == 'Adjacent samples':
+        df = df1 if fig_mode == 'Starting point' else df2
+        x_values = [i.split(" - ")[1] for i in df.index.tolist()]
+        for c, measure in enumerate(['Jaccard distance', 'Turnover', 'Nestedness']):
+            fig.add_trace(go.Scatter(x=x_values, y=df[measure].values.tolist(), name=measure, mode='lines+markers',
+                                     line=dict(width=linewidth, color=colors[c]), marker=dict(size=scattersize*0.6, color=colors[c])))
+        fig.update_yaxes(title='Beta diversity')
+        fig.update_xaxes(dtick='linear')
+        if fig_mode == 'Starting point':
+            title = f'Comparison to the first sample ({samples[0]})'
+        else:
+            title = 'Comparison of adjacent samples'
+    else:
+        # density chart of all pairwise comparisons
+        for c, (measure, df) in enumerate(zip(['Jaccard distance', 'Turnover', 'Nestedness'], [df3_jaccard, df3_turnover, df3_nestedness])):
+            values = df.values[upper]
+            values = values[~np.isnan(values)]
+            y_values, bin_edges = np.histogram(values, bins=50, range=(0, 1))
+            x_values = (bin_edges[:-1] + bin_edges[1:]) / 2
+            fig.add_trace(go.Scatter(x=x_values, y=y_values, mode='lines', name=measure, line=dict(width=linewidth, color=colors[c])))
+        fig.update_yaxes(rangemode='tozero', title='Number of comparisons')
+        fig.update_xaxes(range=(0,1), title='Beta diversity')
+        title = 'All pairwise comparisons'
+
+    # Default Layout
+    fig.update_yaxes(title_font=dict(size=fontsize), tickfont=dict(size=fontsize))
+    fig.update_xaxes(title_font=dict(size=fontsize), tickfont=dict(size=fontsize))
+    fig.update_layout(template=template, font_size=fontsize, showlegend=showlegend, title=title)
+
+    # Plot
+    TTT_plotly_style(fig, y_axis='fraction' if fig_mode != 'All pairwise' else 'zero')
+    st.plotly_chart(fig, config=st.session_state['TTT_config'])
+
+    # Summary
+    col1, col2, col3 = st.columns(3)
+    for col, row in zip([col1, col2, col3], summary):
+        col.metric(f'⌀ {row[0]} (all pairs)', f'{row[1]} (±{row[2]})')
+
+    # Export
+    if fig_taxon == 'Hash':
+        fig_taxon = st.session_state['TTT_hash'][:-1]
+    suffix = f"{name}_{fig_level}_{fig_taxon}_nestedness_turnover"
+    export_plot("Beta_diversity", f"{suffix}_{fig_mode.replace(' ', '_').lower()}", fig, "plotly")
+
+    # Write each dataframe to a different worksheet
+    active_project_path = st.session_state['active_project_path']
+    os.makedirs(active_project_path / "Beta_diversity", exist_ok=True)
+    with pd.ExcelWriter(active_project_path / "Beta_diversity" / f"{suffix}.xlsx", engine='xlsxwriter') as writer:
+        summary_df.to_excel(writer, sheet_name='Summary', index=False)
+        df1.to_excel(writer, sheet_name='Starting point')
+        df2.to_excel(writer, sheet_name='Adjacent samples')
+        df3_jaccard.to_excel(writer, sheet_name='Matrix (Jaccard)')
+        df3_turnover.to_excel(writer, sheet_name='Matrix (Turnover)')
+        df3_nestedness.to_excel(writer, sheet_name='Matrix (Nestedness)')
+
+########################################################################################################################
+# RDA
+
+def rda_analysis():
+
+    # Layout
+    fontsize = st.session_state['TTT_fontsize']
+    template = st.session_state['TTT_template']
+    showlegend = st.session_state['TTT_showlegend']
+    scattersize = st.session_state['TTT_scattersize']
+
+    # Tables
+    name = st.session_state['table_display_name'].stem
+    df_taxon_table = st.session_state['df_taxon_table'].copy()
+    df_metadata_table = st.session_state['df_metadata_table'].copy()
+    df_samples = st.session_state['df_samples'].copy()
+
+    # Options
+    group = st.session_state['rda_taxon'] # taxonomic level
+    measure = st.session_state['rda_measure'] # reads or richness
+    variables = st.session_state['rda_variables'] # explanatory (abiotic) variables
+    color_level = st.session_state['rda_color_level'] # metadata used for the sample colors
+    color_mode = st.session_state['rda_color']
+    topx_taxa = st.session_state['rda_topx_taxa']
+    topx_env = st.session_state['rda_topx_env']
+    scale = st.session_state['rda_scale']
+    showlabels = st.session_state['rda_showlabels']
+
+    if len(variables) == 0:
+        st.warning('Please select at least one explanatory variable!')
+        return
+
+    ####################################################################################################
+    # Explanatory variables (only samples with values for all variables can be used)
+    meta_enc = df_metadata_table.set_index('Samples').loc[df_samples, variables]
+    meta_enc = meta_enc.apply(pd.to_numeric, errors='coerce')
+    complete_samples = meta_enc.dropna().index.tolist()
+    if len(complete_samples) < len(df_samples):
+        st.warning(f'{len(df_samples) - len(complete_samples)} sample(s) without values for all selected variables were excluded.')
+    samples = [i for i in complete_samples if df_taxon_table[i].sum() != 0] # empty samples cannot be used
+    meta_enc = meta_enc.loc[samples]
+
+    if len(samples) <= len(variables) + 1:
+        st.error(f'Not enough samples ({len(samples)}) for {len(variables)} explanatory variables!')
+        return
+
+    ####################################################################################################
+    # Prepare table: taxa (columns) x samples (rows)
+    sub_df = df_taxon_table[df_taxon_table[group] != '']
+    if measure == 'Reads':
+        # Hellinger transformation of the relative reads
+        taxa_df = sub_df.groupby(group)[samples].sum().T
+        taxa_rel = taxa_df.div(taxa_df.sum(axis=1).replace(0, np.nan), axis=0).fillna(0)
+        taxa_hel = np.sqrt(taxa_rel.astype(float))
+    else:
+        # number of hashes per taxon (square root transformed)
+        taxa_df = (sub_df[samples] != 0).groupby(sub_df[group]).sum().T
+        taxa_hel = np.sqrt(taxa_df.astype(float))
+    taxa_hel.columns = [str(i) for i in taxa_hel.columns]
+
+    # standardise the explanatory variables (mean = 0, SD = 1)
+    meta_scaled = (meta_enc - meta_enc.mean()) / meta_enc.std(ddof=0)
+    constant_vars = meta_scaled.columns[meta_scaled.isna().all()].tolist()
+    if constant_vars != []:
+        st.error(f'These variables have the same value in all samples and cannot be used: {", ".join(constant_vars)}')
+        return
+
+    # RDA
+    try:
+        rda_res = rda(taxa_hel, meta_scaled)
+    except Exception as e:
+        st.error(f'RDA could not be calculated: {e}')
+        return
+
+    if rda_res.samples.shape[1] < 2:
+        st.error('The RDA has less than 2 axes. Please select more explanatory variables!')
+        return
+
+    # Scores
+    RDA_samples = rda_res.samples
+    env_vectors = rda_res.biplot_scores
+    features = rda_res.features
+
+    ####################################################################################################
+    # Sample colors
+    sample_groups = metadata_for_samples(df_metadata_table, samples, color_level) if color_level != 'Samples' else ['Samples'] * len(samples)
+    sorted_groups = sorted(set(sample_groups), key=str)
+    if color_mode == 'Color scale':
+        colors = get_colors_from_scale(st.session_state['TTT_colorscale'], len(sorted_groups))
+    elif color_mode == 'Color sequence':
+        colors = get_colors_from_sequence(st.session_state['TTT_colorsequence'], len(sorted_groups))
+    else:
+        colors = [st.session_state['TTT_color1']] * len(sorted_groups)
+    group_colors = {j: colors[i] for i, j in enumerate(sorted_groups)}
+
+    fig = go.Figure()
+
+    # --- Samples ---
+    for sample_group in sorted_groups:
+        group_samples = [i for i, j in zip(samples, sample_groups) if j == sample_group]
+        fig.add_trace(go.Scatter(
+            x=RDA_samples.loc[group_samples].iloc[:, 0],
+            y=RDA_samples.loc[group_samples].iloc[:, 1],
+            mode='markers+text' if showlabels != 'Hide' else 'markers',
+            text=group_samples,
+            textposition=showlabels if showlabels != 'Hide' else None,
+            name=str(sample_group),
+            cliponaxis=False,
+            showlegend=color_level != 'Samples',
+            marker=dict(size=scattersize, color=group_colors[sample_group])
+        ))
+
+    # --- Taxa arrows ---
+    # Compute importance (vector length in ordination space) and select the top X taxa
+    feat = features.iloc[:, :2].copy()
+    feat['importance'] = (feat.iloc[:, 0] ** 2 + feat.iloc[:, 1] ** 2) ** 0.5
+    top_taxa = feat.nlargest(topx_taxa, 'importance').index
+    for taxon in top_taxa:
+        x_end = feat.loc[taxon].iloc[0] * scale
+        y_end = feat.loc[taxon].iloc[1] * scale
+        fig.add_trace(go.Scatter(x=[x_end], y=[y_end], mode='text', text=[taxon], textposition='top center', textfont=dict(color='grey'), cliponaxis=False, showlegend=False))
+        fig.add_annotation(x=x_end, y=y_end, ax=0, ay=0, xref='x', yref='y', axref='x', ayref='y',
+                           showarrow=True, arrowhead=3, arrowsize=1.5, arrowwidth=1.5, arrowcolor='darkgrey', text='')
+
+    # --- Environmental arrows ---
+    env = env_vectors.iloc[:, :2].copy()
+    env['importance'] = (env.iloc[:, 0] ** 2 + env.iloc[:, 1] ** 2) ** 0.5
+    top_env_vars = env.nlargest(topx_env, 'importance').index
+    for var in top_env_vars:
+        x_end = env.loc[var].iloc[0] * scale
+        y_end = env.loc[var].iloc[1] * scale
+        fig.add_trace(go.Scatter(x=[x_end], y=[y_end], mode='text', text=[f'<b>{var}</b>'], textposition='top center', cliponaxis=False, showlegend=False))
+        fig.add_annotation(x=x_end, y=y_end, ax=0, ay=0, xref='x', yref='y', axref='x', ayref='y',
+                           showarrow=True, arrowhead=3, arrowsize=1.5, arrowwidth=2, arrowcolor='black', text='')
+
+    # Layout
+    if group == 'Hash':
+        group = st.session_state['TTT_hash'][:-1]
+    fig.update_layout(
+        template=template,
+        title=f'RDA: {group} ({measure}) - constrained variance: {rda_res.proportion_explained.iloc[:len(variables)].sum() * 100:.1f}%',
+        xaxis_title=f'RDA1 ({rda_res.proportion_explained.iloc[0] * 100:.1f}%)',
+        yaxis_title=f'RDA2 ({rda_res.proportion_explained.iloc[1] * 100:.1f}%)',
+        showlegend=showlegend,
+        font_size=fontsize
+    )
+    fig.update_yaxes(title_font=dict(size=fontsize), tickfont=dict(size=fontsize))
+    fig.update_xaxes(title_font=dict(size=fontsize), tickfont=dict(size=fontsize))
+
+    # Plot
+    TTT_plotly_style(fig, y_axis='keep')
+    st.plotly_chart(fig, config=st.session_state['TTT_config'])
+
+    ####################################################################################################
+    # Association of each taxon with each variable (dot product of the vectors on RDA1/RDA2)
+    results = []
+    for var in env.index:
+        env_vec = env.loc[var].iloc[:2].values
+        if np.linalg.norm(env_vec) == 0:
+            continue
+        for taxon in feat.index:
+            tax_vec = feat.loc[taxon].iloc[:2].values
+            if np.linalg.norm(tax_vec) == 0:
+                continue
+            score = np.dot(env_vec, tax_vec)
+            results.append([var, taxon, score, abs(score)])
+    scores_df = pd.DataFrame(results, columns=['Variable', 'Taxon', 'Score', '|Score|'])
+    scores_df = scores_df.sort_values('|Score|', ascending=False)
+
+    st.write('Strongest taxon/variable associations (RDA1/RDA2):')
+    st.dataframe(scores_df.head(10), hide_index=True)
+
+    # Export
+    suffix = f'{name}_{group}_{measure.replace(" ", "_")}_RDA'
+    export_plot("Beta_diversity", suffix, fig, "plotly")
+    active_project_path = st.session_state['active_project_path']
+    os.makedirs(active_project_path / "Beta_diversity", exist_ok=True)
+    with pd.ExcelWriter(active_project_path / "Beta_diversity" / f"{suffix}.xlsx", engine='xlsxwriter') as writer:
+        scores_df.to_excel(writer, sheet_name='Taxon-Variable scores', index=False)
+        rda_res.proportion_explained.to_frame('Proportion explained').to_excel(writer, sheet_name='Explained variance')
+        RDA_samples.to_excel(writer, sheet_name='Sample scores')
+        features.to_excel(writer, sheet_name='Taxon scores')
+        env_vectors.to_excel(writer, sheet_name='Variable scores')
 
 ########################################################################################################################
 # Population Dynamics
@@ -2988,7 +3557,7 @@ def haplotype_distribution():
     df_samples = st.session_state['df_samples'].copy()
     haplotype_taxa = st.session_state['haplotype_taxa']
     haplotype_level = st.session_state['haplotype_level']
-    name = st.session_state['table_display_name'].stem
+    haplotype_mode = st.session_state['haplotype_mode']
 
     colors = get_colors_from_scale(TTT_colorscale, len(haplotype_taxa))
 
@@ -2997,10 +3566,7 @@ def haplotype_distribution():
     for c, haplotype_taxon in enumerate(haplotype_taxa):
         sub_df = df_taxon_table[df_taxon_table[haplotype_level] == haplotype_taxon]
 
-        y_values = []
-        for sample in df_samples:
-            y_value = len([i for i in sub_df[sample].values.tolist() if i != 0])
-            y_values.append(y_value)
+        y_values = (sub_df[df_samples] != 0).sum().tolist()
 
 
         if haplotype_mode == 'Scatter':
@@ -3025,12 +3591,359 @@ def haplotype_distribution():
     fig.update_layout(template=template, font_size=fontsize, showlegend=showlegend, title=f'{haplotype_level}-level {TTT_hash}')
 
     # Plot
+    TTT_plotly_style(fig)
     st.plotly_chart(fig, config=st.session_state['TTT_config'])
     export_plot('Haplotypes', f'{name}_{haplotype_level}_{haplotype_mode}', fig, 'plotly')
 
     # Dataframe
     res_df = pd.DataFrame(output_lst, columns=['Taxon'] + df_samples)
     export_table("Haplotypes", f'{name}_{haplotype_level}_{haplotype_mode}', res_df, "xlsx")
+
+########################################################################################################################
+# Phylogenetic Tree & Haplotype Network
+# Taxon Table -> FASTA -> alignment -> distance matrix -> tree (Neighbor-Joining/UPGMA) or network (minimum spanning network)
+
+def run_with_live_log(command, title, log_file=None):
+    """ Runs an external program (e.g. IQ-TREE, PICRUSt2) and shows its last output lines live in the app """
+    st.write(f'**{title}**')
+    log_box = st.empty()
+    lines = []
+    process = subprocess.Popen([str(i) for i in command], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+    for line in process.stdout:
+        lines.append(line.rstrip())
+        log_box.code('\n'.join(lines[-8:]), language=None)
+    process.wait()
+    if log_file is not None:
+        with open(log_file, 'w') as f:
+            f.write('\n'.join(lines))
+    return process.returncode, lines
+
+def find_program(names):
+    # first installed program of the list (e.g. ['iqtree3', 'iqtree2', 'iqtree'])
+    import shutil
+    for name in names:
+        if shutil.which(name) is not None:
+            return name
+    return None
+
+def phylo_selection():
+    # Collect the selected hashes and their sequences + tip labels
+    df_taxon_table = st.session_state['df_taxon_table']
+    df_samples = st.session_state['df_samples']
+    phylo_level = st.session_state['phylo_level'] # taxonomic level used to select the taxa
+    phylo_taxa = st.session_state['phylo_taxa'] # selected taxa
+    phylo_label = st.session_state['phylo_label'] # additional tip label (or 'None')
+    phylo_id_length = st.session_state['phylo_id_length'] # number of characters of the hash shown
+
+    df = df_taxon_table[df_taxon_table[phylo_level].isin(phylo_taxa)].copy()
+    df = df[df[df_samples].sum(axis=1) != 0]
+
+    # Tip labels: hash ID (shortened) and optionally a taxonomic level
+    labels = []
+    for hash, row in zip(df['Hash'].values.tolist(), df.to_dict('records')):
+        label = str(hash)[:phylo_id_length]
+        if phylo_label != 'None' and row[phylo_label] != '':
+            label = f'{label} {row[phylo_label]}'
+        labels.append(label)
+
+    # Labels must be unique (e.g. if the IDs are shortened too much)
+    seen = {}
+    for i, label in enumerate(labels):
+        if label in seen:
+            seen[label] += 1
+            labels[i] = f'{label} ({seen[label]})'
+        else:
+            seen[label] = 1
+
+    df['TTT_label'] = labels
+    df['TTT_reads'] = df[df_samples].sum(axis=1)
+    df['TTT_occurrence'] = (df[df_samples] != 0).sum(axis=1)
+    return df
+
+@st.cache_data(show_spinner=False, max_entries=5)
+def calculate_sequence_differences(hashes, sequences, method):
+    """
+    Returns two matrices (hashes x hashes):
+    n_diff = number of differences (mismatches + gaps)
+    p_dist = proportion of differences (p-distance)
+    and the aligned sequences (MAFFT only, else None)
+    """
+    n = len(sequences)
+    n_diff = np.zeros((n, n))
+    p_dist = np.zeros((n, n))
+    aligned = None
+
+    if method == 'MAFFT':
+        # Multiple sequence alignment with MAFFT
+        import tempfile
+        from Bio import SeqIO
+        with tempfile.TemporaryDirectory() as tmp:
+            fasta_in = Path(tmp) / 'input.fasta'
+            with open(fasta_in, 'w') as f:
+                for i, seq in enumerate(sequences):
+                    f.write(f'>{i}\n{seq}\n')
+            result = subprocess.run(['mafft', '--auto', '--quiet', str(fasta_in)], capture_output=True, text=True)
+            fasta_out = Path(tmp) / 'aligned.fasta'
+            with open(fasta_out, 'w') as f:
+                f.write(result.stdout)
+            records = {int(r.id): str(r.seq).upper() for r in SeqIO.parse(fasta_out, 'fasta')}
+
+        # MAFFT failed or returned an unexpected result -> use the pairwise alignments instead
+        aligned = [records.get(i, '') for i in range(n)]
+        if result.returncode != 0 or len(set([len(i) for i in aligned])) != 1 or '' in aligned:
+            aligned = None
+            method = 'Pairwise (Biopython)'
+
+    if method == 'MAFFT':
+        # Count the differences in the alignment (positions where both sequences have a gap are ignored)
+        arr = np.array([list(i) for i in aligned])
+        for i in range(n):
+            both_gaps = (arr == '-') & (arr[i] == '-')
+            diffs = ((arr != arr[i]) & ~both_gaps).sum(axis=1)
+            length = (~both_gaps).sum(axis=1)
+            n_diff[i] = diffs
+            p_dist[i] = diffs / length
+    else:
+        # Pairwise global alignments with Biopython (no extra software needed)
+        from Bio import Align
+        aligner = Align.PairwiseAligner(mode='global', match_score=1, mismatch_score=-1, open_gap_score=-3, extend_gap_score=-1)
+        for i in stqdm(range(n), desc='Pairwise alignments'):
+            for j in range(i+1, n):
+                counts = aligner.align(sequences[i], sequences[j])[0].counts()
+                diffs = counts.mismatches + counts.gaps
+                length = counts.identities + counts.mismatches + counts.gaps
+                n_diff[i, j] = n_diff[j, i] = diffs
+                p_dist[i, j] = p_dist[j, i] = diffs / length
+
+    return n_diff, p_dist, aligned, method
+
+def phylo_distances(df):
+    # Alignment method: MAFFT if installed, otherwise Biopython pairwise alignments
+    import shutil
+    if st.session_state['phylo_alignment'] == 'MAFFT' and shutil.which('mafft') is None:
+        st.warning('MAFFT was not found - using Biopython pairwise alignments instead. To install MAFFT: conda install -c bioconda mafft')
+        method = 'Pairwise (Biopython)'
+    else:
+        method = st.session_state['phylo_alignment']
+
+    hashes = tuple(df['Hash'].values.tolist())
+    sequences = tuple([str(i).upper().replace(' ', '') for i in df['Seq'].values.tolist()])
+    with st.spinner(f'Aligning {len(sequences)} sequences ({method})...'):
+        n_diff, p_dist, aligned, used_method = calculate_sequence_differences(hashes, sequences, method)
+    if used_method != method:
+        st.warning('MAFFT did not return a valid alignment - Biopython pairwise alignments were used instead.')
+    method = used_method
+
+    # Export FASTA (+ alignment)
+    name = st.session_state['table_display_name'].stem
+    output_folder = st.session_state['active_project_path'] / 'Phylogeny'
+    os.makedirs(output_folder, exist_ok=True)
+    with open(output_folder / f'{name}_phylogeny.fasta', 'w') as f:
+        for label, seq in zip(df['TTT_label'], sequences):
+            f.write(f'>{label}\n{seq}\n')
+    if aligned is not None:
+        with open(output_folder / f'{name}_phylogeny_aligned.fasta', 'w') as f:
+            for label, seq in zip(df['TTT_label'], aligned):
+                f.write(f'>{label}\n{seq}\n')
+
+    labels = df['TTT_label'].values.tolist()
+    export_table('Phylogeny', f'{name}_differences', pd.DataFrame(n_diff.astype(int), index=labels, columns=labels), 'xlsx', True)
+    return n_diff, p_dist, method, aligned
+
+def phylogenetic_tree():
+    from Bio import Phylo
+    from Bio.Phylo.TreeConstruction import DistanceMatrix, DistanceTreeConstructor
+
+    name = st.session_state['table_display_name'].stem
+    fontsize = st.session_state['TTT_fontsize']
+    tree_method = st.session_state['phylo_tree_method']
+
+    df = phylo_selection()
+    if len(df) < 3:
+        st.warning('Please select at least 3 sequences!')
+        return
+    if len(df) > 300:
+        st.warning(f'{len(df)} sequences selected - please select max. 300 sequences (the tree would not be readable and the alignment takes very long).')
+        return
+
+    # Maximum likelihood needs IQ-TREE and a multiple alignment (MAFFT)
+    iqtree = find_program(['iqtree3', 'iqtree2', 'iqtree'])
+    if tree_method == 'Maximum Likelihood (IQ-TREE)':
+        if iqtree is None:
+            st.warning('IQ-TREE was not found - a Neighbor-Joining tree is calculated instead. To install IQ-TREE: conda install -c bioconda iqtree')
+            tree_method = 'Neighbor-Joining'
+        elif find_program(['mafft']) is None:
+            st.warning('IQ-TREE needs a multiple alignment, but MAFFT was not found - a Neighbor-Joining tree is calculated instead. To install MAFFT: conda install -c bioconda mafft')
+            tree_method = 'Neighbor-Joining'
+        else:
+            st.session_state['phylo_alignment'] = 'MAFFT'
+
+    n_diff, p_dist, method, aligned = phylo_distances(df)
+    labels = df['TTT_label'].values.tolist()
+
+    if tree_method == 'Maximum Likelihood (IQ-TREE)' and aligned is None:
+        st.warning('No multiple alignment available - a Neighbor-Joining tree is calculated instead.')
+        tree_method = 'Neighbor-Joining'
+
+    if tree_method == 'Maximum Likelihood (IQ-TREE)':
+        # IQ-TREE: best substitution model (ModelFinder) + 1000 ultrafast bootstraps
+        output_folder = st.session_state['active_project_path'] / 'Phylogeny'
+        prefix = output_folder / f'{name}_iqtree'
+        aln_fasta = output_folder / f'{name}_iqtree_input.fasta'
+        with open(aln_fasta, 'w') as f:
+            for i, seq in enumerate(aligned):
+                f.write(f'>seq{i}\n{seq}\n') # simple IDs (IQ-TREE changes special characters in names)
+        command = [iqtree, '-s', aln_fasta, '-m', 'MFP', '-T', 'AUTO', '--prefix', prefix, '-redo']
+        if len(labels) >= 4:
+            command += ['-B', '1000'] # ultrafast bootstrap needs at least 4 sequences
+        returncode, log_lines = run_with_live_log(command, 'IQ-TREE progress:')
+        if returncode != 0 or not Path(f'{prefix}.treefile').exists():
+            st.error('IQ-TREE failed - see the log above.')
+            return
+
+        # Best model (from the IQ-TREE report)
+        model = ''
+        with open(f'{prefix}.iqtree') as f:
+            for line in f:
+                if line.startswith('Best-fit model according to'):
+                    model = line.split(':')[-1].strip()
+
+        # Read the tree and replace the IDs by the tip labels
+        tree = Phylo.read(f'{prefix}.treefile', 'newick')
+        for tip in tree.get_terminals():
+            tip.name = labels[int(tip.name.replace('seq', ''))]
+        tree.root_at_midpoint()
+        tree_title = f'Maximum-likelihood tree (IQ-TREE, {model}{", 1000 ultrafast bootstraps" if len(labels) >= 4 else ""})'
+        x_label = 'Substitutions per site'
+    else:
+        # Neighbor-Joining (Biopython needs the lower triangle of the distance matrix)
+        lower_triangle = [p_dist[i, :i+1].tolist() for i in range(len(labels))]
+        dm = DistanceMatrix(names=labels, matrix=lower_triangle)
+        tree = DistanceTreeConstructor().nj(dm)
+        tree.root_at_midpoint()
+        tree_title = f'Neighbor-Joining tree (p-distance, {method})'
+        x_label = 'Branch length (p-distance)'
+    tree.ladderize()
+
+    # Inner nodes have no labels
+    for clade in tree.get_nonterminals():
+        clade.name = None
+
+    # Tip labels with the genus/species name in italic (only for "simple" names, special characters would break the formatting)
+    tip_labels = {}
+    phylo_label = st.session_state['phylo_label']
+    label_names = df[phylo_label] if phylo_label in ['Genus', 'Species'] else [''] * len(df)
+    for label, species in zip(df['TTT_label'], label_names):
+        tip_labels[label] = label
+        if species != '' and label.endswith(species) and re.fullmatch(r'[A-Za-z0-9 .\-/]+', species):
+            italic = species.replace(' ', '\\ ')
+            tip_labels[label] = label[:-len(species)] + '$\\it{' + italic + '}$'
+
+    # Plot (height grows with the number of tips)
+    fig_height = max(4, len(labels) * 0.25)
+    fig, ax = plt.subplots(figsize=(st.session_state['TTT_width'] / 100, fig_height))
+    with plt.rc_context({'font.size': max(6, fontsize - 6)}):
+        Phylo.draw(tree, axes=ax, do_show=False, label_func=lambda clade: tip_labels.get(clade.name, '') if clade.name else '',
+                   branch_labels=lambda clade: f'{clade.confidence:.0f}' if clade.confidence is not None and not clade.is_terminal() else None) # bootstrap values
+    ax.set_title(f'{tree_title} - {len(labels)} {st.session_state["TTT_hash"]}', fontsize=fontsize, fontweight='bold')
+    ax.xaxis.grid(st.session_state['TTT_xgrid'], color='lightgrey')
+    ax.set_axisbelow(True)
+    ax.set_ylabel('')
+    ax.set_yticks([])
+    ax.set_xlabel(x_label)
+    for spine in ['top', 'right', 'left']:
+        ax.spines[spine].set_visible(False)
+    st.pyplot(fig)
+
+    # Export
+    suffix = f'{name}_{"ML" if tree_method == "Maximum Likelihood (IQ-TREE)" else "NJ"}_tree'
+    output_folder = st.session_state['active_project_path'] / 'Phylogeny'
+    Phylo.write(tree, output_folder / f'{suffix}.nwk', 'newick')
+    export_plot('Phylogeny', suffix, fig, 'matplot')
+    plt.close(fig)
+    st.success(f'Tree saved as "Phylogeny/{suffix}.nwk" (Newick, e.g. for iTOL or FigTree).')
+
+def haplotype_network():
+    import networkx as nx
+    from scipy.sparse.csgraph import minimum_spanning_tree
+
+    name = st.session_state['table_display_name'].stem
+    fontsize = st.session_state['TTT_fontsize']
+    template = st.session_state['TTT_template']
+    showlegend = st.session_state['TTT_showlegend']
+    node_size = st.session_state['phylo_node_size']
+    color_level = st.session_state['phylo_color']
+    show_labels = st.session_state['phylo_network_labels']
+
+    df = phylo_selection()
+    if len(df) < 2:
+        st.warning('Please select at least 2 sequences!')
+        return
+    if len(df) > 300:
+        st.warning(f'{len(df)} sequences selected - please select max. 300 sequences.')
+        return
+
+    n_diff, p_dist, method, aligned = phylo_distances(df)
+    labels = df['TTT_label'].values.tolist()
+
+    # Minimum spanning network: connect all haplotypes with the smallest number of mutations
+    # (identical sequences have 0 differences -> use a tiny value so they are still connected)
+    mst = minimum_spanning_tree(np.where(n_diff == 0, 1e-6, n_diff)).toarray()
+    G = nx.Graph()
+    for i, label in enumerate(labels):
+        G.add_node(i)
+    for i, j in zip(*np.nonzero(mst)):
+        # line length grows with the number of mutations (log scale, so that 1 vs. 30 mutations still fit in one plot)
+        G.add_edge(int(i), int(j), weight=int(round(n_diff[i, j])), length=1 + np.log1p(n_diff[i, j]))
+
+    # Layout: edge length ~ number of mutations
+    pos = nx.kamada_kawai_layout(G, weight='length') if len(labels) > 2 else nx.spring_layout(G, seed=1)
+
+    fig = go.Figure()
+
+    # Edges + number of mutations
+    for i, j, data in G.edges(data=True):
+        x0, y0 = pos[i]
+        x1, y1 = pos[j]
+        fig.add_trace(go.Scatter(x=[x0, x1], y=[y0, y1], mode='lines', line=dict(color='grey', width=1.5), hoverinfo='skip', showlegend=False))
+        fig.add_trace(go.Scatter(x=[(x0 + x1) / 2], y=[(y0 + y1) / 2], mode='text', text=[str(data['weight'])],
+                                 textfont=dict(size=fontsize * 0.7, color='black'), hoverinfo='skip', showlegend=False))
+
+    # Nodes: size = reads or number of samples, color = taxonomic level
+    if node_size == 'Reads':
+        size_values = df['TTT_reads'].values.astype(float)
+    else:
+        size_values = df['TTT_occurrence'].values.astype(float)
+    sizes = 8 + 22 * np.sqrt(size_values / size_values.max())
+
+    groups = df[color_level].replace('', 'Unassigned').values.tolist() if color_level != 'None' else ['All'] * len(df)
+    sorted_groups = sorted(set(groups), key=str)
+    colors = get_colors_from_sequence(st.session_state['TTT_colorsequence'], len(sorted_groups))
+    for c, group in enumerate(sorted_groups):
+        idx = [i for i, g in enumerate(groups) if g == group]
+        fig.add_trace(go.Scatter(
+            x=[pos[i][0] for i in idx], y=[pos[i][1] for i in idx],
+            mode='markers+text' if show_labels == 'Show' else 'markers',
+            text=[labels[i] for i in idx], textposition='top center',
+            hovertext=[f'{labels[i]}<br>Reads: {int(df["TTT_reads"].iloc[i]):,}<br>Samples: {int(df["TTT_occurrence"].iloc[i])}' for i in idx],
+            hoverinfo='text',
+            marker=dict(size=[sizes[i] for i in idx], color=colors[c], line=dict(color='black', width=1)),
+            name=f'{group} ({len(idx)})', showlegend=color_level != 'None'))
+
+    fig.update_xaxes(visible=False)
+    fig.update_yaxes(visible=False, scaleanchor='x')
+    fig.update_layout(template=template, font_size=fontsize, showlegend=showlegend,
+                      title=f'Haplotype network ({len(labels)} {st.session_state["TTT_hash"]}, numbers on the lines = mutations, {method})',
+                      legend_title_text=f'{color_level} ({st.session_state["TTT_hash"]})' if color_level != 'None' else None)
+
+    TTT_plotly_style(fig, y_axis='keep')
+    st.plotly_chart(fig, config=st.session_state['TTT_config'])
+
+    # Export
+    suffix = f'{name}_haplotype_network'
+    export_plot('Phylogeny', suffix, fig, 'plotly')
+    edges_df = pd.DataFrame([[labels[i], labels[j], d['weight']] for i, j, d in G.edges(data=True)], columns=['From', 'To', 'Mutations'])
+    export_table('Phylogeny', f'{suffix}_edges', edges_df, 'xlsx', False)
 
 ########################################################################################################################
 # Time Series
@@ -3070,13 +3983,8 @@ def time_series_richness():
     df_taxon_table_simple = df_taxon_table_simple[df_taxon_table_simple[fig_taxon] != '']
 
     # Prepare x-values and y-values (using actual sample names as x-values)
-    x_values = []
-    y_values = []
-    for sample in df_samples:
-        sub_df = df_taxon_table_simple[[fig_taxon, sample]]
-        measure = len(sub_df[sub_df[sample] != 0].values.tolist())
-        x_values.append(sample)
-        y_values.append(measure)
+    x_values = list(df_samples)
+    y_values = (df_taxon_table_simple[df_samples] != 0).sum().tolist()
 
     # Plot original data points
     fig = go.Figure()
@@ -3097,7 +4005,7 @@ def time_series_richness():
 
     # Bootstrapping to calculate confidence intervals
     bootstrapped_fits = []
-    for _ in range(fig_confidence_interval):
+    for _ in stqdm(range(fig_bootstraps), desc='Bootstrapping'):
         # Resample the data with replacement
         resample_indices = np.random.choice(range(len(x_numeric)), size=len(x_numeric), replace=True)
         resample_x_numeric = np.array(x_numeric)[resample_indices]
@@ -3170,120 +4078,771 @@ def time_series_richness():
     df[f'{fig_taxon} Richness (LOESS)'] = loess_y
 
     # Plot
+    TTT_plotly_style(fig, f'{fig_taxon} richness over time')
     st.plotly_chart(fig, config=st.session_state['TTT_config'])
     export_plot("Time_series", f"{name}_{fig_taxon}", fig, "plotly")
     export_table("Time_series", f"{name}_{fig_taxon}", df, "xlsx")
 
 ########################################################################################################################
-# API
-def gbif_accession():
+# Animated Timeline
 
-    ## create copies of the dataframes
+MONTH_ORDER = [
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+]
+MONTH_ABBR = [m[:3] for m in MONTH_ORDER]
+
+def parse_month_column(series):
+    """Normalize a month column (names, abbreviations, numbers, or dates)
+    into full month names. Returns None if the column does not contain months."""
+    if pd.api.types.is_datetime64_any_dtype(series):
+        return series.dt.month.map(lambda m: MONTH_ORDER[m - 1])
+    numeric = pd.to_numeric(series, errors="coerce")
+    if numeric.notna().all() and numeric.between(1, 12).all() and (numeric % 1 == 0).all():
+        return numeric.astype(int).map(lambda m: MONTH_ORDER[m - 1])
+    text = series.astype(str).str.strip()
+    lower = text.str.lower()
+    full_lookup = {m.lower(): m for m in MONTH_ORDER}
+    abbr_lookup = {m.lower(): full for m, full in zip(MONTH_ABBR, MONTH_ORDER)}
+    mapped = lower.map(full_lookup).fillna(lower.str[:3].map(abbr_lookup))
+    if mapped.notna().all():
+        return mapped
+    return None
+
+def timeline_values():
+    """ Richness per time point (x-axis) and line (one line per group, or a single line) """
+
+    # Tables
+    df_taxon_table = st.session_state['df_taxon_table']
+    df_metadata_table = st.session_state['df_metadata_table'].copy()
+
+    # Options
+    x_col = st.session_state['tl_x'] # metadata column with the time points (e.g. Month)
+    line_col = st.session_state['tl_lines'] # metadata column that splits the lines (or 'None')
+    fig_taxon = st.session_state['tl_taxon']
+    tl_calc = st.session_state['tl_calc'] # pooled or mean per sample
+    x_order = st.session_state['tl_order']
+    tl_mode = st.session_state['tl_mode'] # 'Richness' or 'Selected taxa'
+
+    # Only samples with a time point
+    df_metadata_table = df_metadata_table[df_metadata_table[x_col] != '']
+
+    # Order of the x-axis
+    months = parse_month_column(df_metadata_table[x_col])
+    if x_order == 'Months (Jan-Dec)':
+        if months is None:
+            st.error(f'The column "{x_col}" does not contain months (names, abbreviations or numbers 1-12).')
+            return None
+        df_metadata_table['TTT_x'] = months.values
+        x_labels = [i for i in MONTH_ORDER if i in df_metadata_table['TTT_x'].values]
+    elif x_order == 'Alphabetical / numerical':
+        df_metadata_table['TTT_x'] = df_metadata_table[x_col]
+        x_labels = sorted(df_metadata_table['TTT_x'].unique(), key=lambda i: (pd.to_numeric(i, errors='coerce'), str(i)))
+    else:
+        df_metadata_table['TTT_x'] = df_metadata_table[x_col]
+        x_labels = list(df_metadata_table['TTT_x'].unique()) # order of the Metadata Table
+
+    # Selected taxa: one line per taxon (e.g. rel. reads of Brown trout, Burbot and Pike)
+    if tl_mode == 'Selected taxa':
+        return selected_taxa_values(df_taxon_table, df_metadata_table, x_labels)
+
+    # Lines
+    if line_col == 'None':
+        df_metadata_table['TTT_line'] = f'{fig_taxon} richness'
+    else:
+        df_metadata_table['TTT_line'] = df_metadata_table[line_col]
+        df_metadata_table = df_metadata_table[df_metadata_table['TTT_line'] != '']
+    lines = list(df_metadata_table['TTT_line'].unique())
+
+    # Richness: number of taxa with reads (missing taxonomy is excluded)
+    df_taxa = df_taxon_table[df_taxon_table[fig_taxon] != '']
+    res = pd.DataFrame(index=x_labels, columns=lines, dtype=float)
+    for x in stqdm(x_labels, desc='Calculating richness per time point'):
+        for line in lines:
+            samples = df_metadata_table[(df_metadata_table['TTT_x'] == x) & (df_metadata_table['TTT_line'] == line)]['Samples'].values.tolist()
+            if samples == []:
+                continue # no samples -> no value (gap in the line)
+            if tl_calc == 'Pooled samples':
+                reads = df_taxa[samples].sum(axis=1)
+                res.loc[x, line] = df_taxa.loc[reads != 0, fig_taxon].nunique()
+            else:
+                res.loc[x, line] = np.mean([df_taxa.loc[df_taxa[sample] != 0, fig_taxon].nunique() for sample in samples])
+
+    res.index = [str(i) for i in res.index]
+    res.columns = [str(i) for i in res.columns]
+    return res
+
+def selected_taxa_values(df_taxon_table, df_metadata_table, x_labels):
+    """ One line per selected taxon: rel. reads, reads or number of ESVs per time point """
+    taxa_level = st.session_state['tl_taxa_level']
+    selected_taxa = st.session_state['tl_selected_taxa']
+    measure = st.session_state['tl_taxa_measure']
+    tl_calc = st.session_state['tl_calc']
+
+    res = pd.DataFrame(index=x_labels, columns=selected_taxa, dtype=float)
+    for x in stqdm(x_labels, desc='Calculating values per time point'):
+        samples = df_metadata_table[df_metadata_table['TTT_x'] == x]['Samples'].values.tolist()
+        if samples == []:
+            continue
+        # pooled: all samples of a time point together, mean: each sample separately and then the mean
+        sample_groups = [samples] if tl_calc == 'Pooled samples' else [[sample] for sample in samples]
+        for taxon in selected_taxa:
+            values = []
+            for group_samples in sample_groups:
+                taxon_df = df_taxon_table[df_taxon_table[taxa_level] == taxon]
+                taxon_reads = taxon_df[group_samples].sum().sum()
+                if measure.startswith('Rel. Reads'):
+                    total_reads = df_taxon_table[group_samples].sum().sum()
+                    values.append(taxon_reads / total_reads * 100 if total_reads != 0 else 0)
+                elif measure == 'Reads':
+                    values.append(taxon_reads)
+                else:
+                    values.append((taxon_df[group_samples].sum(axis=1) != 0).sum()) # number of ESVs
+            res.loc[x, taxon] = np.mean(values)
+
+    res.index = [str(i) for i in res.index]
+    res.columns = [str(i) for i in res.columns]
+    return res
+
+def timeline_plotly(res, title, y_label):
+    # Normal (static) plotly figure
+    fontsize = st.session_state['TTT_fontsize']
+    template = st.session_state['TTT_template']
+    showlegend = st.session_state['TTT_showlegend']
+    linewidth = st.session_state['TTT_linewidth']
+    scattersize = st.session_state['TTT_scattersize']
+    colors = get_colors_from_sequence(st.session_state['TTT_colorsequence'], len(res.columns))
+
+    fig = go.Figure()
+    for c, line in enumerate(res.columns):
+        fig.add_trace(go.Scatter(x=res.index, y=res[line], name=line, mode='lines+markers', connectgaps=True,
+                                 line=dict(shape='spline', smoothing=0.8, width=linewidth, color=colors[c]),
+                                 marker=dict(size=scattersize, color=colors[c])))
+    fig.update_yaxes(rangemode='tozero', title=y_label)
+    fig.update_xaxes(type='category')
+    fig.update_yaxes(title_font=dict(size=fontsize), tickfont=dict(size=fontsize))
+    fig.update_xaxes(title_font=dict(size=fontsize), tickfont=dict(size=fontsize))
+    fig.update_layout(template=template, font_size=fontsize, showlegend=showlegend and len(res.columns) > 1, title=title)
+    return fig
+
+def animated_timeline(res, output_path, title, y_label, seconds=4.0, hold_seconds=1.5, fps=30):
+    """Animate every column of `res` as its own line, drawn in parallel
+    across the x-axis, on a single shared chart (matplotlib -> .mp4 or .gif)."""
+
+    import matplotlib.animation as animation
+    from scipy.interpolate import PchipInterpolator
+
+    COLOR_GRID = "#e1e0d9"
+    COLOR_BASELINE = "#c3c2b7"
+    COLOR_TEXT_PRIMARY = "#0b0b0b"
+    COLOR_TEXT_SECONDARY = "#52514e"
+    COLOR_TEXT_MUTED = "#898781"
+    COLOR_SURFACE = "#fcfcfb"
+    COLOR_MARKER_RING = "#fcfcfb"
+    colors = get_colors_from_sequence(st.session_state['TTT_colorsequence'], len(res.columns))
+
+    x_labels = res.index.tolist()
+    n = len(x_labels)
+    x_idx = np.arange(n)
+    fine_x = np.linspace(0, n - 1, 40 * n)
+
+    # Build one smooth, monotone-safe spline per line (time points without samples are skipped)
+    series = []
+    for i, col in enumerate(res.columns):
+        y_all = res[col].to_numpy(dtype=float)
+        valid = ~np.isnan(y_all)
+        if valid.sum() < 2:
+            continue # a line needs at least 2 points
+        spline = PchipInterpolator(x_idx[valid], y_all[valid])
+        fine_valid = (fine_x >= x_idx[valid].min()) & (fine_x <= x_idx[valid].max())
+        series.append({
+            "col": col,
+            "color": colors[i],
+            "x": x_idx[valid],
+            "y": y_all[valid],
+            "fine_x": fine_x[fine_valid],
+            "fine_y": spline(fine_x[fine_valid]),
+        })
+
+    if series == []:
+        st.error('Every line needs at least 2 time points!')
+        return None
+
+    build_frames = max(int(seconds * fps), 2)
+    hold_frames = max(int(hold_seconds * fps), 0)
+    total_frames = build_frames + hold_frames
+
+    fig, ax = plt.subplots(figsize=(st.session_state['TTT_width'] / 100, st.session_state['TTT_height'] / 160), dpi=150)
+    fig.patch.set_facecolor(COLOR_SURFACE)
+    ax.set_facecolor(COLOR_SURFACE)
+
+    ax.set_xlim(-0.4, n - 1 + 0.4)
+    all_y = np.concatenate([s["y"] for s in series])
+    y_min, y_max = float(all_y.min()), float(all_y.max())
+    y_pad = (y_max - y_min) * 0.15 or max(y_max * 0.15, 1)
+    ax.set_ylim(min(0, y_min - y_pad * 0.2), y_max + y_pad)
+    # relative values (%): always 0 to 100
+    if st.session_state.get('tl_mode') == 'Selected taxa' and st.session_state.get('tl_taxa_measure', '').startswith('Rel. Reads'):
+        ax.set_ylim(0, 100)
+
+    ax.set_xticks(x_idx)
+    ax.set_xticklabels([lbl[:3] if lbl in MONTH_ORDER else lbl for lbl in x_labels], color=COLOR_TEXT_MUTED, fontsize=11)
+    ax.tick_params(axis="x", length=0)
+    ax.tick_params(axis="y", colors=COLOR_TEXT_MUTED, labelsize=11)
+
+    for spine in ("top", "right", "left"):
+        ax.spines[spine].set_visible(False)
+    ax.spines["bottom"].set_color(COLOR_BASELINE)
+
+    ax.yaxis.grid(st.session_state['TTT_ygrid'], color=COLOR_GRID, linewidth=1)
+    ax.xaxis.grid(st.session_state['TTT_xgrid'], color=COLOR_GRID, linewidth=1)
+    ax.set_axisbelow(True)
+
+    ax.set_title(title, color=COLOR_TEXT_PRIMARY, fontsize=15, loc="left", pad=14, fontweight='bold')
+    ax.set_ylabel(y_label, color=COLOR_TEXT_SECONDARY, fontsize=12)
+
+    for s in series:
+        s["line"], = ax.plot([], [], color=s["color"], linewidth=2.5,
+                              solid_capstyle="round", label=s["col"])
+        s["tip"], = ax.plot([], [], marker="o", markersize=9, color=s["color"],
+                             markeredgecolor=COLOR_MARKER_RING, markeredgewidth=1.5, linestyle="none")
+        s["markers"], = ax.plot([], [], marker="o", markersize=8, color=s["color"],
+                                 markeredgecolor=COLOR_MARKER_RING, markeredgewidth=1.5, linestyle="none")
+
+    if len(series) >= 2:
+        # >=2 lines: identity must not rely on color alone -- legend is mandatory.
+        # (placed outside of the chart, so it never covers the lines)
+        legend = ax.legend(loc="upper left", bbox_to_anchor=(1.01, 1), frameon=False, fontsize=11, labelcolor=COLOR_TEXT_SECONDARY)
+        # genus and species names in italic
+        df_taxon_table = st.session_state['df_taxon_table']
+        taxon_names = set(df_taxon_table['Genus'].unique().tolist() + df_taxon_table['Species'].unique().tolist()) - {''}
+        for text in legend.get_texts():
+            if text.get_text() in taxon_names:
+                text.set_style('italic')
+
+    fig.tight_layout()
+
+    def frame_update(i):
+        artists = []
+        if i < build_frames:
+            progress = (i + 1) / build_frames
+            reveal_x = progress * (n - 1)
+            for s in series:
+                mask = s["fine_x"] <= reveal_x
+                passed = s["x"] <= reveal_x
+                s["line"].set_data(s["fine_x"][mask], s["fine_y"][mask])
+                if mask.any():
+                    s["tip"].set_data([s["fine_x"][mask][-1]], [s["fine_y"][mask][-1]])
+                s["markers"].set_data(s["x"][passed], s["y"][passed])
+                artists += [s["line"], s["tip"], s["markers"]]
+        else:
+            for s in series:
+                s["line"].set_data(s["fine_x"], s["fine_y"])
+                s["tip"].set_data([], [])
+                s["markers"].set_data(s["x"], s["y"])
+                artists += [s["line"], s["tip"], s["markers"]]
+        return artists
+
+    ani = animation.FuncAnimation(fig, frame_update, frames=total_frames, blit=False)
+
+    output_path = Path(output_path)
+    if output_path.suffix.lower() == ".gif":
+        writer = animation.PillowWriter(fps=fps)
+    else:
+        writer = animation.FFMpegWriter(fps=fps, bitrate=3000)
+    progress_bar = st.progress(0.0, text='Rendering the video...')
+    ani.save(output_path, writer=writer, progress_callback=lambda i, n: progress_bar.progress((i + 1) / n, text=f'Rendering the video... frame {i + 1}/{n}'))
+    progress_bar.empty()
+    plt.close(fig)
+    return output_path
+
+def timeline_plot():
+    name = st.session_state['table_display_name'].stem
+    fig_taxon = st.session_state['tl_taxon']
+    x_col = st.session_state['tl_x']
+    line_col = st.session_state['tl_lines']
+    tl_output = st.session_state['tl_output']
+    tl_format = st.session_state['tl_format']
+
+    res = timeline_values()
+    if res is None:
+        return
+    if len(res) < 2:
+        st.error(f'At least 2 time points are needed, but "{x_col}" has only {len(res)}.')
+        return
+
+    # Titles
+    mean_text = ' (mean per sample)' if st.session_state['tl_calc'] == 'Mean per sample' else ''
+    if st.session_state['tl_mode'] == 'Selected taxa':
+        measure = st.session_state['tl_taxa_measure']
+        title = st.session_state['tl_title'] if st.session_state['tl_title'] != '' else f'{measure} per {x_col}'
+        y_label = measure + mean_text
+        suffix = f'{name}_{st.session_state["tl_taxa_level"]}_{measure.split(" (")[0].replace(" ", "").replace(".", "")}_{x_col}_timeline'
+    else:
+        taxon_name = st.session_state['TTT_hash'][:-1] if fig_taxon == 'Hash' else fig_taxon
+        title = st.session_state['tl_title'] if st.session_state['tl_title'] != '' else f'{taxon_name} richness per {x_col}'
+        y_label = f'{taxon_name} richness' + mean_text
+        suffix = f'{name}_{taxon_name}_{x_col}_{line_col}_timeline'
+    suffix = suffix + ('_mean' if st.session_state['tl_calc'] == 'Mean per sample' else '')
+
+    # Normal plotly figure
+    fig = timeline_plotly(res, title, y_label)
+    TTT_plotly_style(fig, y_axis='percent' if st.session_state['tl_mode'] == 'Selected taxa' and st.session_state['tl_taxa_measure'].startswith('Rel. Reads') else 'zero')
+    st.plotly_chart(fig, config=st.session_state['TTT_config'])
+    export_plot("Time_series", suffix, fig, "plotly")
+    export_table("Time_series", suffix, res, "xlsx", True)
+
+    # Animated video
+    if tl_output == 'Plot + animated video':
+        active_project_path = st.session_state['active_project_path']
+        os.makedirs(active_project_path / "Time_series", exist_ok=True)
+        if tl_format == '.mp4':
+            import matplotlib.animation as animation
+            if not animation.writers.is_available('ffmpeg'):
+                st.warning('ffmpeg was not found, so the video is saved as .gif instead. For .mp4 install ffmpeg: conda install -c conda-forge ffmpeg')
+                tl_format = '.gif'
+        output_path = active_project_path / "Time_series" / f'{suffix}{tl_format}'
+        with st.spinner('Rendering the video...'):
+            output_path = animated_timeline(res, output_path, title, y_label,
+                                            seconds=st.session_state['tl_seconds'], hold_seconds=st.session_state['tl_hold'], fps=st.session_state['tl_fps'])
+        if output_path is not None:
+            if tl_format == '.mp4':
+                st.video(str(output_path))
+            else:
+                st.image(str(output_path))
+            st.success(f'Saved video as "Time_series/{output_path.name}".')
+
+########################################################################################################################
+# API
+########################################################################################################################
+# GBIF validation (mirrors APSCALE-blast "gbif": synonym check (F8), habitat download, occurrence validation (F5-F7))
+
+COL_XR = '7ddf754f-d193-4cc9-b351-99906754a03b' # GBIF Backbone (Catalogue of Life eXtended Release)
+
+## Flags added by the GBIF validation (same as APSCALE-blast)
+FLAG_GBIF_MOST_ABUNDANT = 'F5 (GBIF: most abundant of ambiguous taxa)'
+FLAG_GBIF_NO_OCCURRENCE = 'F6 (GBIF: no occurrence in region)'
+FLAG_GBIF_GENUS_REPLACEMENT = 'F7 (GBIF: replaced by most abundant species of genus)'
+FLAG_GBIF_SYNONYM = 'F8 (GBIF: synonym replaced by accepted name)'
+
+def circle_wkt(lat, lon, radius_km, n_points=8):
+    """WKT polygon approximating a circle of radius_km around (lat, lon), counter-clockwise for GBIF."""
+    R = 6371.0088  # mean Earth radius (km)
+    d = radius_km / R
+    lat1, lon1 = math.radians(lat), math.radians(lon)
+    coords = []
+    for i in range(n_points):
+        brg = -2 * math.pi * i / n_points  # decreasing bearing = counter-clockwise
+        lat2 = math.asin(math.sin(lat1) * math.cos(d) + math.cos(lat1) * math.sin(d) * math.cos(brg))
+        lon2 = lon1 + math.atan2(math.sin(brg) * math.sin(d) * math.cos(lat1),
+                                 math.cos(d) - math.sin(lat1) * math.sin(lat2))
+        coords.append(f'{math.degrees(lon2):.5f} {math.degrees(lat2):.5f}')
+    coords.append(coords[0])  # close the ring
+    return f'POLYGON(({", ".join(coords)}))'
+
+def gbif_taxa_to_keys(all_species):
+    # Exact match against the GBIF Backbone (same taxonomy as the occurrence index)
+    # Synonyms resolve to their accepted species: all names of one species share one key
+    # Names with special characters (e.g. 'Cottus asper/rhenanus', 'Salmo sp.') are skipped
+    from pygbif import species as pygbif_species
+    gbif_key_dict = {}       # species or genus name -> GBIF key
+    accepted_name_dict = {}  # species name -> accepted species name
+    for species in stqdm(all_species, desc='Fetching GBIF taxa keys'):
+        species_name = species
+        genus_name = species.split(' ')[0]
+
+        # Only plain names (letters and spaces)
+        if not re.fullmatch(r'[A-Za-z ]+', species_name):
+            continue
+
+        try:
+            res = pygbif_species.name_backbone(scientificName=species_name, strict=True, checklistKey=COL_XR)
+        except Exception:
+            continue
+        time.sleep(0.2)
+
+        # Only accept exact matches (no fuzzy or higher-rank matches)
+        match_type = res.get('diagnostics', {}).get('matchType', res.get('matchType', ''))
+        if match_type != 'EXACT':
+            continue
+
+        # Accepted species (synonyms resolve to their accepted species) and its genus
+        classification = {c.get('rank'): c for c in res.get('classification', [])}
+        accepted = res.get('acceptedUsage') or res.get('usage') or {}
+        if 'SPECIES' in classification:
+            species_key = classification['SPECIES'].get('key')
+            accepted_name = classification['SPECIES'].get('name', '')
+        elif accepted.get('rank') == 'SPECIES':
+            species_key = accepted.get('key')
+            accepted_name = accepted.get('canonicalName', '')
+        else:
+            species_key = res.get('speciesKey')
+            accepted_name = res.get('species', '')
+        genus_key = classification.get('GENUS', {}).get('key') or res.get('genusKey')
+
+        if species_key:
+            accepted_name = accepted_name if accepted_name != '' else species_name
+            accepted_name_dict[species_name] = accepted_name
+            gbif_key_dict[species_name] = str(species_key)
+            gbif_key_dict[accepted_name] = str(species_key)
+        if genus_key:
+            # Store under the original and the accepted genus name (synonyms can move genera)
+            gbif_key_dict[genus_name] = str(genus_key)
+            gbif_key_dict[accepted_name_dict.get(species_name, species_name).split(' ')[0]] = str(genus_key)
+    return gbif_key_dict, accepted_name_dict
+
+def gbif_taxon_counts(keys, batch_size=50, **region):
+    from pygbif import occurrences as occ
+    keys = [str(k) for k in keys]
+    counts = {k: 0 for k in keys}
+    for i in stqdm(range(0, len(keys), batch_size), desc='Counting GBIF occurrences'):
+        batch = keys[i:i + batch_size]
+        res = occ.search(
+            taxonKey=batch,
+            checklistKey=COL_XR,
+            hasGeospatialIssue=False,
+            facet='speciesKey',
+            facetLimit=len(batch) * 5,
+            limit=0,
+            **region,
+        )
+        for c in res['facets'][0]['counts'] if res['facets'] else []:
+            if c['name'] in counts:
+                counts[c['name']] = c['count']
+        time.sleep(1)
+    return counts
+
+def gbif_top_species_in_genus(genus_key, **region):
+    from pygbif import occurrences as occ
+    from pygbif import species as pygbif_species
+    result = {}
+    res = occ.search(
+        taxonKey=str(genus_key),
+        checklistKey=COL_XR,
+        hasGeospatialIssue=False,
+        facet='speciesKey',
+        facetLimit=2,          # facets are sorted by count, so these are the top two
+        limit=0,
+        **region,
+    )
+    top = res['facets'][0]['counts'] if res['facets'] else []
+    if not top or (len(top) == 2 and top[0]['count'] == top[1]['count']):
+        result[genus_key] = False
+    else:
+        match = pygbif_species.name_backbone(scientificName='', usageKey=str(top[0]['name']), checklistKey=COL_XR)
+        result[genus_key] = match.get('usage', {}).get('canonicalName', False)
+    time.sleep(1)
+    return result
+
+def gbif_backbone_key(species_name):
+    # Habitat (species profiles) and IUCN category only exist for the old GBIF Backbone keys (numbers, e.g. 8215487),
+    # not for the COL XR keys used for the occurrences (e.g. '5TV4F') -> look up the GBIF Backbone key separately
+    from pygbif import species as pygbif_species
+    try:
+        res = pygbif_species.name_backbone(scientificName=species_name, strict=True, checklistKey=None) # None = GBIF Backbone
+    except Exception:
+        return ''
+    classification = {c.get('rank'): c for c in res.get('classification', [])}
+    key = classification.get('SPECIES', {}).get('key') or res.get('speciesKey') or ''
+    return str(key) if str(key).isdigit() else ''
+
+def gbif_habitat_by_key(backbone_key):
+    # backbone_key = GBIF Backbone key (see gbif_backbone_key)
+    from pygbif import species as pygbif_species
+    HABITATS = ('freshwater', 'marine', 'terrestrial')
+    if backbone_key == '':
+        return ''
+    try:
+        res = pygbif_species.name_usage(key=backbone_key, data='speciesProfiles', limit=100)
+    except Exception:
+        return ''
+    found = set()
+    for profile in res.get('results', []):
+        text = (profile.get('habitat') or '').lower()
+        for h in HABITATS:
+            if h in text or profile.get(h):
+                found.add(h)
+    return ', '.join(h for h in HABITATS if h in found)
+
+def split_ambiguous_taxa(ambiguous_taxa):
+    # 'Species a (99.1), Species b (98.7)' -> ['Species a', 'Species b']
+    return [x.strip() for x in re.sub(r'\s*\([^)]*\)', '', str(ambiguous_taxa)).split(',') if x.strip() != '']
+
+def move_before_seq(df, columns):
+    # trait columns belong between the taxonomy and the "Seq" column
+    other = [i for i in df.columns if i not in columns]
+    seq_loc = other.index('Seq')
+    return df[other[:seq_loc] + columns + other[seq_loc:]]
+
+def gbif_validation():
     df_taxon_table = st.session_state['df_taxon_table'].copy()
     df_metadata_table = st.session_state['df_metadata_table'].copy()
     table_display_name = st.session_state['table_display_name']
 
-    ## store results here
-    species_dict = {'': ['', '', '', '', '']}
-    OTU_species = []
-    OTU_keys = []
-    OTU_genusKeys = []
-    OTU_synonyms = []
-    OTU_iucnRedListCategory = []
-    OTU_habitat = []
-    OTU_gbif_link = []
+    # Options
+    region_mode = st.session_state['gbif_val_region'] # None (synonyms only), Continent, Countries, Lat/Lon + radius
+    similarity_threshold = st.session_state['gbif_val_similarity']
+    habitat_lookup = st.session_state['gbif_val_habitat']
+    flag_7 = st.session_state['gbif_val_flag7']
+    synonyms_only = region_mode == 'None (synonyms only)'
 
-    for row in stqdm(df_taxon_table.values.tolist()):
-        species = row[7]
+    # Search region
+    region = {}
+    if region_mode == 'Continent':
+        region = {'continent': st.session_state['gbif_val_continent'].upper().replace(' ', '_')}
+    elif region_mode == 'Countries':
+        countries = [i.strip().upper() for i in st.session_state['gbif_val_countries'].split(',') if i.strip() != '']
+        if countries == []:
+            st.warning('Please enter at least one country code (e.g. DE, FR)!')
+            return
+        region = {'country': countries}
+    elif region_mode == 'Lat/Lon + radius':
+        region = {'geometry': circle_wkt(st.session_state['gbif_val_lat'], st.session_state['gbif_val_lon'], st.session_state['gbif_val_radius'], n_points=8)}
 
-        ## request GBIF
-        if species != '':
-            if species not in species_dict.keys():
-                query = species.replace(' ', '%20')
-                # Initialize a counter for the number of attempts
-                attempts = 0
-                # Initialize a flag for whether the request was successful
-                success = False
+    # Columns of APSCALE tables (empty if not present)
+    df = df_taxon_table
+    for col in ['Flag', 'Ambiguous taxa']:
+        if col not in df.columns:
+            df[col] = ''
+    df['Flag'] = df['Flag'].astype(str).replace('nan', '')
+    similarity_values = pd.to_numeric(df['Similarity'], errors='coerce').fillna(0)
 
-                while not success and attempts < 20:
-                    try:
-                        # Make a GET request to the API
-                        response = requests.get(f'https://api.gbif.org/v1/species/match?name={query}')
+    # Collect all species (assigned + ambiguous taxa)
+    all_species = [i for i in df['Species'].unique().tolist() if i != '']
+    for ambiguous_taxa in df['Ambiguous taxa'].values.tolist():
+        if ambiguous_taxa != '':
+            all_species.extend(split_ambiguous_taxa(ambiguous_taxa))
+    all_species = sorted(set(all_species))
 
-                        # If the request was successful, parse the response text as JSON
-                        if response.status_code == 200:
-                            data = json.loads(response.text)
-                            success = True
-                        else:
-                            attempts += 1
-                    except requests.exceptions.RequestException as e:
-                        # If there was a network problem (e.g. DNS resolution, refused connection, etc), increment the counter and try again
-                        attempts += 1
+    # Fetch GBIF keys (species and their genera) and accepted names
+    gbif_key_dict, accepted_name_dict = gbif_taxa_to_keys(all_species)
 
-                # If the request was not successful after 20 attempts, print a warning
-                if not success:
-                    species_dict[species] = [''] * 6
+    # Replace synonyms by accepted names (keep the original assignment)
+    df['Species (original)'] = df['Species']
+    df['Species'] = [accepted_name_dict.get(i, i) for i in df['Species']]
+    synonym_mask = (df['Species'] != df['Species (original)']).tolist()
+    df.loc[df['Species'] != df['Species (original)'], 'Genus'] = df.loc[df['Species'] != df['Species (original)'], 'Species'].str.split().str[0]
+    all_species = sorted({accepted_name_dict.get(i, i) for i in all_species})
+
+    # Fetch habitats (species only)
+    habitat_dict = {}
+    if habitat_lookup == True:
+        for species in stqdm(all_species, desc='Fetching habitats'):
+            if gbif_key_dict.get(species, '') != '':
+                habitat_dict[species] = gbif_habitat_by_key(gbif_backbone_key(accepted_name_dict.get(species, species)))
+            else:
+                habitat_dict[species] = ''
+
+    species_row = []
+    flag_row = []
+    occurrence_row = []
+
+    if synonyms_only == True:
+        # Synonyms only: no occurrence search
+        for i, row in enumerate(df.to_dict('records')):
+            species = row['Species']
+            flag = row['Flag']
+
+            # Ambiguous taxa that are all synonyms of one species: assign this species (F8)
+            if flag != '' and similarity_values.iloc[i] >= similarity_threshold:
+                ambiguous_species = split_ambiguous_taxa(row['Ambiguous taxa'])
+                ambiguous_species = list(dict.fromkeys([accepted_name_dict.get(name, name) for name in ambiguous_species]))
+                if len(ambiguous_species) == 1:
+                    species = ambiguous_species[0]
+                    flag = f'{flag}, {FLAG_GBIF_SYNONYM}'
+
+            species_row.append(species)
+            flag_row.append(flag)
+            occurrence_row.append('')
+    else:
+        # Fetch occurrences for all species keys (batched)
+        all_species_keys = sorted({gbif_key_dict[i] for i in all_species if gbif_key_dict.get(i, '') != ''})
+        occurrence_dict = gbif_taxon_counts(all_species_keys, **region)
+        genus_top_species_dict = {}
+
+        def species_occurrences(species):
+            # Number of GBIF occurrences in the region (0 if the species has no GBIF key)
+            species_key = gbif_key_dict.get(species, '')
+            if species_key == '':
+                return 0
+            return occurrence_dict.get(str(species_key), 0)
+
+        def genus_top_species(genus):
+            # Most abundant species of the genus in the region (False if none or tie); one request per genus
+            if genus not in genus_top_species_dict:
+                genus_key = gbif_key_dict.get(genus, '')
+                if genus == '' or genus_key == '':
+                    genus_top_species_dict[genus] = False
                 else:
-                    # add data to dict
-                    species_dict[species] = [data.get('species', ''), data.get('speciesKey', ''),
-                                             data.get('genusKey', ''), data.get('synonym', '')]
+                    genus_top_species_dict[genus] = gbif_top_species_in_genus(genus_key, **region)[genus_key]
+            return genus_top_species_dict[genus]
 
-                    # Make a GET request to the API to get IUCN Red List Category
-                    response = requests.get(
-                        f"https://api.gbif.org/v1/species/{data.get('speciesKey', '')}/iucnRedListCategory")
-                    if response.status_code == 200:
-                        iucn_data = json.loads(response.text)
-                        species_dict[species].append(iucn_data.get('code', ''))
+        # Process taxa
+        for i, row in enumerate(stqdm(df.to_dict('records'), desc=f'Validating {st.session_state["TTT_hash"]}')):
+            similarity = similarity_values.iloc[i]
+            species = row['Species']
+            flag = row['Flag']
+
+            # Only validate sequences with high similarity
+            if similarity < similarity_threshold:
+                species_row.append(species); flag_row.append(flag); occurrence_row.append('')
+                continue
+
+            # A) Flagged assignments: choose between the ambiguous taxa
+            if flag != '':
+                ambiguous_species = split_ambiguous_taxa(row['Ambiguous taxa'])
+                if ambiguous_species == []:
+                    species_row.append(species); flag_row.append(flag); occurrence_row.append('')
+                    continue
+
+                # Merge synonyms: replace by accepted names and drop duplicates (order is kept)
+                ambiguous_species = list(dict.fromkeys([accepted_name_dict.get(i, i) for i in ambiguous_species]))
+
+                # All ambiguous taxa are synonyms of one species: F8
+                if len(ambiguous_species) == 1:
+                    species_row.append(ambiguous_species[0])
+                    flag_row.append(f'{flag}, {FLAG_GBIF_SYNONYM}')
+                    occurrence_row.append(f'{ambiguous_species[0]} (o={species_occurrences(ambiguous_species[0])})')
+                    continue
+
+                # Check how often each ambiguous taxon occurs
+                ambiguous_occurrence_dict = {i: species_occurrences(i) for i in ambiguous_species}
+
+                # Rank by occurrences (second place is -1 if there is only one taxon)
+                ambiguous_occurrence_sorted = sorted(ambiguous_occurrence_dict.items(), key=lambda item: item[1], reverse=True)
+                most_occurrence = ambiguous_occurrence_sorted[0]
+                second_occurrence = ambiguous_occurrence_sorted[1] if len(ambiguous_occurrence_sorted) > 1 else ('', -1)
+
+                # No occurrences at all: F6, or F7 if enabled and the genus has one most abundant species
+                if most_occurrence[1] == 0:
+                    top_species = genus_top_species(row['Genus']) if flag_7 == True else False
+                    if top_species != False:
+                        species_row.append(top_species)
+                        flag_row.append(f'{flag}, {FLAG_GBIF_GENUS_REPLACEMENT}')
                     else:
-                        species_dict[species].append('')
+                        species_row.append('')
+                        flag_row.append(f'{flag}, {FLAG_GBIF_NO_OCCURRENCE}')
 
-                    # Make a GET request to the API to get habitat
-                    response = requests.get(
-                        f"https://api.gbif.org/v1/species/{data.get('speciesKey', '')}/speciesProfiles")
-                    if response.status_code == 200:
-                        habitat_data = json.loads(response.text)
-                        habitat = ', '.join([j for j in sorted(set([i.get('habitat', '').lower() for i in habitat_data['results']])) if j != ''])
-                        species_dict[species].append(habitat)
+                # One clearly most abundant taxon: F5
+                elif most_occurrence[1] > second_occurrence[1]:
+                    species_row.append(most_occurrence[0])
+                    flag_row.append(f'{flag}, {FLAG_GBIF_MOST_ABUNDANT}')
+
+                # Tie: keep the original assignment
+                else:
+                    species_row.append(species)
+                    flag_row.append(flag)
+
+                occurrence_row.append(', '.join([f'{i} (o={ambiguous_occurrence_dict[i]})' for i in ambiguous_species]))
+                continue
+
+            # B) Unflagged species assignment
+            if species != '':
+                n_occurrences = species_occurrences(species)
+
+                # Species occurs in the region: keep
+                if n_occurrences != 0:
+                    species_row.append(species)
+                    flag_row.append(flag)
+
+                # No occurrences: F6, or F7 if enabled and the genus has one most abundant species
+                else:
+                    top_species = genus_top_species(row['Genus']) if flag_7 == True else False
+                    if top_species != False:
+                        species_row.append(top_species)
+                        flag_row.append(FLAG_GBIF_GENUS_REPLACEMENT)
                     else:
-                        species_dict[species].append('')
+                        species_row.append('')
+                        flag_row.append(FLAG_GBIF_NO_OCCURRENCE)
 
-                time.sleep(0.5)
+                occurrence_row.append(f'{species} (o={n_occurrences})')
 
-            # create link
-            gbif_url = f'https://www.gbif.org/species/{str(species_dict[species][1])}'
+            # C) No species assignment: nothing to validate
+            else:
+                species_row.append(species); flag_row.append(flag); occurrence_row.append('')
 
-            ## append results
-            OTU_species.append(species_dict[species][0])
-            OTU_keys.append(str(species_dict[species][1]))
-            OTU_genusKeys.append(str(species_dict[species][2]))
-            OTU_synonyms.append(str(species_dict[species][3]))
-            OTU_iucnRedListCategory.append(species_dict[species][4])
-            OTU_habitat.append(species_dict[species][5])
-            OTU_gbif_link.append(gbif_url)
-        else:
-            ## append results
-            OTU_species.append('')
-            OTU_keys.append('')
-            OTU_genusKeys.append('')
-            OTU_synonyms.append('')
-            OTU_iucnRedListCategory.append('')
-            OTU_habitat.append('')
-            OTU_gbif_link.append('')
+    # Synonym flag for all rows whose species was replaced by its accepted name
+    for i, replaced in enumerate(synonym_mask):
+        if replaced == True and FLAG_GBIF_SYNONYM not in flag_row[i]:
+            flag_row[i] = f'{flag_row[i]}, {FLAG_GBIF_SYNONYM}' if flag_row[i] != '' else FLAG_GBIF_SYNONYM
 
-    ## append to traits df
-    similarity_loc = df_taxon_table.columns.tolist().index('Similarity')+1
-    df_taxon_table.insert(loc=similarity_loc, column='speciesKey', value=OTU_keys)
-    df_taxon_table.insert(loc=similarity_loc, column='genusKey', value=OTU_genusKeys)
-    df_taxon_table.insert(loc=similarity_loc, column='GBIF species', value=OTU_species)
-    df_taxon_table.insert(loc=similarity_loc, column='Synonym', value=OTU_synonyms)
-    df_taxon_table.insert(loc=similarity_loc, column='iucnRedListCategory', value=OTU_iucnRedListCategory)
-    df_taxon_table.insert(loc=similarity_loc, column='Habitat', value=OTU_habitat)
-    df_taxon_table.insert(loc=similarity_loc, column='GBIF', value=OTU_gbif_link)
+    # The validated table
+    df['Species'] = species_row
+    df['Flag'] = flag_row
+    mask = (df['Genus'] == '') & (df['Species'] != '')
+    df.loc[mask, 'Genus'] = df.loc[mask, 'Species'].str.split().str[0]
+    new_columns = ['Species (original)', 'Flag', 'Ambiguous taxa']
+    if synonyms_only == False:
+        df['GBIF occ.'] = occurrence_row
+        new_columns.append('GBIF occ.')
+    if habitat_lookup == True:
+        df['Habitat'] = df['Species'].map(habitat_dict).fillna('')
+        new_columns.append('Habitat')
+    df = move_before_seq(df, [i for i in df.columns if i in new_columns])
 
-    ## export table
+    # Update the "Taxon" column (taxonomy string)
+    if 'Taxon' in df.columns:
+        df['Taxon'] = df[st.session_state['taxa_cols']].astype(str).agg(";".join, axis=1)
+
+    # Summary
+    n_flags = {flag: sum([flag in i for i in flag_row]) for flag in [FLAG_GBIF_MOST_ABUNDANT, FLAG_GBIF_NO_OCCURRENCE, FLAG_GBIF_GENUS_REPLACEMENT, FLAG_GBIF_SYNONYM]}
+    summary_df = pd.DataFrame([[k, v] for k, v in n_flags.items()], columns=['Flag', st.session_state['TTT_hash']])
+    st.dataframe(summary_df, hide_index=True)
+
+    # Export
+    suffix = 'gbif_synonyms' if synonyms_only else 'gbif'
+    output_file = export_taxon_table(table_display_name, df, df_metadata_table, suffix, st.session_state['TTT_tableformat'])
+    new_table_message(output_file, f'GBIF validation finished ({sum(synonym_mask)} synonyms replaced).')
+
+def gbif_traits():
+    """ Adds GBIF species data as traits: accepted name, species key, habitat, IUCN Red List category, GBIF link """
+    df_taxon_table = st.session_state['df_taxon_table'].copy()
+    df_metadata_table = st.session_state['df_metadata_table'].copy()
+    table_display_name = st.session_state['table_display_name']
+    add_habitat = st.session_state['gbif_traits_habitat']
+    add_iucn = st.session_state['gbif_traits_iucn']
+
+    # GBIF keys (exact matches, synonyms resolve to the accepted species)
+    all_species = sorted([i for i in df_taxon_table['Species'].unique() if i != ''])
+    gbif_key_dict, accepted_name_dict = gbif_taxa_to_keys(all_species)
+
+    # Traits per species
+    traits = {}
+    for species in stqdm(all_species, desc='Downloading GBIF species data'):
+        species_key = gbif_key_dict.get(species, '')
+        # Habitat, IUCN category and the gbif.org link need the GBIF Backbone key (not the COL XR key)
+        backbone_key = gbif_backbone_key(accepted_name_dict.get(species, species)) if species_key != '' else ''
+        species_traits = {'GBIF accepted name': accepted_name_dict.get(species, ''), 'GBIF speciesKey': species_key,
+                          'GBIF': f'https://www.gbif.org/species/{backbone_key}' if backbone_key != '' else ''}
+        if add_habitat:
+            species_traits['Habitat'] = gbif_habitat_by_key(backbone_key)
+        if add_iucn:
+            iucn = ''
+            if backbone_key != '':
+                try:
+                    response = requests.get(f'https://api.gbif.org/v1/species/{backbone_key}/iucnRedListCategory', timeout=30)
+                    if response.status_code == 200:
+                        iucn = response.json().get('code', '')
+                except Exception:
+                    pass
+            species_traits['IUCN Red List'] = iucn
+        traits[species] = species_traits
+        time.sleep(0.2)
+
+    # Add the traits (before "Seq"); old GBIF traits are replaced
+    trait_columns = list(next(iter(traits.values())).keys()) if traits else []
+    df_taxon_table = df_taxon_table.drop(columns=[i for i in trait_columns if i in df_taxon_table.columns])
+    for col in trait_columns:
+        df_taxon_table[col] = [traits.get(species, {}).get(col, '') for species in df_taxon_table['Species']]
+    df_taxon_table = move_before_seq(df_taxon_table, trait_columns)
+
+    # Export (the active table is updated)
     export_taxon_table(table_display_name, df_taxon_table, df_metadata_table, '', st.session_state['TTT_tableformat'])
     st.session_state['df_taxon_table'] = df_taxon_table.copy()
-    st.success('GBIF Data was implemented!')
+    species_loc = df_taxon_table.columns.tolist().index('Species')
+    st.session_state['df_traits_table'] = df_taxon_table.columns.tolist()[species_loc+1:df_taxon_table.columns.tolist().index('Seq')]
+    n_synonyms = len([i for i in all_species if accepted_name_dict.get(i, i) != i])
+    st.success(f'GBIF data was added for {len([i for i in all_species if gbif_key_dict.get(i, "") != ""])} of {len(all_species)} species ({n_synonyms} synonyms - see "GBIF accepted name").')
 
 def gbif_upload_conversion():
     df_taxon_table = st.session_state['df_taxon_table'].copy()
@@ -3298,19 +4857,16 @@ def gbif_upload_conversion():
     gbif_rvs_primer_name = st.session_state['gbif_rvs_primer_name']
     gbif_rvs_primer_seq = st.session_state['gbif_rvs_primer_seq']
 
-    # Metadata Input
-    if gbif_date != 'None':
-        gbif_date_col = st.session_state['gbif_date']
-        gbif_date_values = df_metadata_table[gbif_date_col]
-    if gbif_lat != 'None':
-        gbif_lat_col = st.session_state['gbif_lat']
-        gbif_lat_values = df_metadata_table[gbif_lat_col]
-    if gbif_lon != 'None':
-        gbif_lon_col = st.session_state['gbif_lon']
-        gbif_lon_col_values = df_metadata_table[gbif_lon_col]
+    # Metadata Input (values in the same order as the samples, empty if not selected)
+    gbif_date_col = st.session_state['gbif_date']
+    gbif_lat_col = st.session_state['gbif_lat']
+    gbif_lon_col = st.session_state['gbif_lon']
+    gbif_date_values = metadata_for_samples(df_metadata_table, df_samples, gbif_date_col) if gbif_date_col != 'None' else [''] * len(df_samples)
+    gbif_lat_values = metadata_for_samples(df_metadata_table, df_samples, gbif_lat_col) if gbif_lat_col != 'None' else [''] * len(df_samples)
+    gbif_lon_values = metadata_for_samples(df_metadata_table, df_samples, gbif_lon_col) if gbif_lon_col != 'None' else [''] * len(df_samples)
 
     # Create OTU Table (Sheet)
-    OTU_table = df_taxon_table[df_samples]
+    OTU_table = df_taxon_table[df_samples].copy()
     OTU_table.index = df_taxon_table['Hash']
     OTU_table.index.name = ''
 
@@ -3321,8 +4877,8 @@ def gbif_upload_conversion():
     # Create Samples Table (Sheet)
     samples_table = pd.DataFrame(df_samples, columns=['id'])
     samples_table['decimalLatitude'] = gbif_lat_values
-    samples_table['decimalLongitude'] = gbif_lon_col_values
-    samples_table['eventDate'] = gbif_date_col
+    samples_table['decimalLongitude'] = gbif_lon_values
+    samples_table['eventDate'] = gbif_date_values
 
     # Create Study Table (Sheet)
     study_table = pd.DataFrame([['target_gene', gbif_target_gene],
@@ -3345,12 +4901,8 @@ def gbif_upload_conversion():
     st.success('GBIF Upload Table was created!')
     open_file(export_file)
 
-def gbif_taxonomy_validation():
-    pass
-
 def gbif_occurrence_download():
     df_taxon_table = st.session_state['df_taxon_table'].copy()
-    occ.download_get(key='0024088-260226173443078')
 
     active_project_path = st.session_state['active_project_path']
     folder_name = 'GBIF'
@@ -3449,7 +5001,6 @@ def sample_map():
     template = st.session_state['TTT_template']
     showlegend = st.session_state['TTT_showlegend']
     scattersize = st.session_state['TTT_scattersize']
-    showlabels = st.session_state['nmds_showlabels']
     linewidth = st.session_state['TTT_linewidth']
     TTT_color1 = st.session_state['TTT_color1']
     TTT_color2 = st.session_state['TTT_color2']
@@ -3459,6 +5010,9 @@ def sample_map():
     map_groups = st.session_state['map_groups']
     fig_color = st.session_state['map_color']
     map_save = st.session_state['map_save']
+    TTT_colorscale = st.session_state['TTT_colorscale']
+    TTT_colorsequence = st.session_state['TTT_colorsequence']
+    TTT_height = st.session_state['TTT_height']
 
     name = st.session_state['table_display_name'].stem
     df_taxon_table = st.session_state['df_taxon_table'].copy()
@@ -3469,6 +5023,7 @@ def sample_map():
     # Colors
     groups = df_metadata_table[map_groups].unique()
     n_groups = len(groups)
+    colors = []
     if fig_color == 'Color Scale':
         colors = get_colors_from_scale(TTT_colorscale, n_groups)
     if fig_color == 'Color Sequence':
@@ -3486,7 +5041,11 @@ def sample_map():
     # Drop samples without Lat Long
     df_sites = df_sites[(df_sites['lat'] != '') & (df_sites['lon'] != '')]
     df_sites['color'] = df_metadata_table['TTT_metadatacolor']
+    df_sites['lat'] = pd.to_numeric(df_sites['lat'], errors='coerce')
+    df_sites['lon'] = pd.to_numeric(df_sites['lon'], errors='coerce')
+    df_sites = df_sites.dropna(subset=['lat', 'lon'])
     if len(df_sites) == 0:
+        st.warning('No valid GPS coordinates found in the Metadata Table!')
         return
 
     ####################################################################################################
@@ -3547,6 +5106,7 @@ def sample_map():
             title=f"{table_display_name.stem} – Sampling Sites ({sample_radius} km)")
     ####################################################################################################
     # Show map in Streamlit
+    TTT_plotly_style(fig, y_axis='keep')
     st.plotly_chart(fig, width='stretch', height=TTT_height, config=st.session_state['TTT_config'])
 
     if map_save == 'Yes':
@@ -3576,6 +5136,9 @@ def gbif_occurrence_validation():
     df_sites = df_metadata_table[["Samples", lat_col, lon_col]].copy()
     df_sites.columns = ["site", "lat", "lon"]
     df_sites = df_sites[(df_sites['lat'] != '') & (df_sites['lon'] != '')]
+    df_sites['lat'] = pd.to_numeric(df_sites['lat'], errors='coerce')
+    df_sites['lon'] = pd.to_numeric(df_sites['lon'], errors='coerce')
+    df_sites = df_sites.dropna(subset=['lat', 'lon'])
 
     # Convert to GeoDataFrame
     gdf = gpd.GeoDataFrame(df_sites, geometry=gpd.points_from_xy(df_sites.lon, df_sites.lat), crs="EPSG:4326")
@@ -3606,7 +5169,7 @@ def gbif_occurrence_validation():
                 counts.append(0)
             time.sleep(0.1)
         res.append(counts)
-    res_df = pd.DataFrame(res, columns=['Species'] + df_samples)
+    res_df = pd.DataFrame(res, columns=['Species'] + df_sites['site'].tolist()) # only samples with GPS coordinates
 
     # calculate correlation to identify species which are unlikely to occur
     df_taxon_table_s = simple_taxon_table(df_taxon_table)[['Species'] + df_samples]
@@ -3627,6 +5190,7 @@ def gbif_occurrence_validation():
 
     # Export Table
     export_table("Maps", suffix, combined_long, "xlsx", False)
+    st.success(f'GBIF occurrence validation finished and saved to "Maps/{suffix}.xlsx".')
 
 def taxon_distribution_map():
     df_taxon_table = st.session_state['df_taxon_table'].copy()
@@ -3642,6 +5206,7 @@ def taxon_distribution_map():
     distmap_save = st.session_state['distmap_save']
     distmap_measure = st.session_state['distmap_measure']
     TTT_scattersize = st.session_state['TTT_scattersize']
+    TTT_height = st.session_state['TTT_height']
 
     ####################################################################################################
     # Filter to taxon to display
@@ -3655,10 +5220,7 @@ def taxon_distribution_map():
         cmin, cmax = 0, 100
     else:
         df_taxon_table_s = df_taxon_table[df_taxon_table[distmap_level] == distmap_taxon]
-        alpha_div_values = []
-        for sample in df_samples:
-            n_hashes = len(df_taxon_table_s[df_taxon_table_s[sample] != 0])
-            alpha_div_values.append(n_hashes)
+        alpha_div_values = (df_taxon_table_s[df_samples] != 0).sum().tolist()
         title=f'{distmap_taxon} ({st.session_state["TTT_hash"]})'
         cmin, cmax = 1, max(alpha_div_values)+1
 
@@ -3670,8 +5232,14 @@ def taxon_distribution_map():
     df_sites.columns = ["site", "lat", "lon"]
     # Drop samples without Lat Long
     df_sites = df_sites[(df_sites['lat'] != '') & (df_sites['lon'] != '')]
-    df_sites[distmap_taxon] = alpha_div_values
+    # values in the order of the sites (samples without GPS coordinates are not shown)
+    sample_values = dict(zip(df_samples, alpha_div_values))
+    df_sites[distmap_taxon] = [sample_values.get(i, 0) for i in df_sites['site']]
+    df_sites['lat'] = pd.to_numeric(df_sites['lat'], errors='coerce')
+    df_sites['lon'] = pd.to_numeric(df_sites['lon'], errors='coerce')
+    df_sites = df_sites.dropna(subset=['lat', 'lon'])
     if len(df_sites) == 0:
+        st.warning('No valid GPS coordinates found in the Metadata Table!')
         return
 
     ####################################################################################################
@@ -3726,10 +5294,210 @@ def taxon_distribution_map():
             center=dict(lat=df_sites["lat"].mean(), lon=df_sites["lon"].mean())),
             title=f"{table_display_name.stem} – {distmap_taxon}")
     ####################################################################################################
+    TTT_plotly_style(fig, y_axis='keep')
     st.plotly_chart(fig, width='stretch', height=TTT_height, config=st.session_state['TTT_config'])
 
     if distmap_save == 'Yes':
         export_plot("Maps", f"{name}_{distmap_taxon}_{distmap_measure}_distmap", fig, "plotly")
+
+########################################################################################################################
+# PICRUSt2 (predicted functions of bacteria and archaea from 16S rRNA sequences)
+
+PICRUSt2_PROGRAMS = ['picrust2_pipeline.py', 'hmmalign', 'epa-ng', 'gappa', 'Rscript'] # PICRUSt2 + the programs it needs
+# conda package of each program
+PICRUSt2_PACKAGES = {'picrust2_pipeline.py': 'picrust2', 'hmmalign': 'hmmer', 'epa-ng': 'epa-ng', 'gappa': 'gappa', 'Rscript': 'r-base', 'castor (R)': 'r-castor',
+                     'PICRUSt2 ≥ 2.6.4': 'picrust2>=2.6.4'}
+# Older PICRUSt2 versions (e.g. 2.4.1) do not work with pandas 3 (AttributeError: 'ArrowStringArray' object has no attribute 'tofile')
+PICRUSt2_MIN_VERSION = (2, 6, 4)
+
+def install_picrust2_dependencies(missing):
+    # Installs the missing programs into the running (TTT) conda environment
+    # --freeze-installed: the packages that are already installed (pandas, numpy, ...) are not changed
+    conda = find_conda()
+    if conda is None:
+        st.error('conda was not found. Please run the command shown above in a terminal (with the TTT environment activated).')
+        return
+    packages = [PICRUSt2_PACKAGES[i] for i in missing]
+    if 'PICRUSt2 ≥ 2.6.4' in missing:
+        # Remove the old PICRUSt2 first (e.g. installed with pip from a downloaded folder)
+        run_with_live_log([sys.executable, '-m', 'pip', 'uninstall', '-y', 'picrust2'], 'Removing the old PICRUSt2 version:')
+    command = [conda, 'install', '-y', '--freeze-installed', '-p', sys.prefix, '-c', 'conda-forge', '-c', 'bioconda'] + packages
+    returncode, log_lines = run_with_live_log(command, f'Installing {", ".join(packages)} (this can take a few minutes):')
+    check_picrust2.clear()
+    if returncode == 0:
+        st.success('Installation finished! The installation check is updated below.')
+    else:
+        st.error('The installation failed - see the log above. You can also run the command shown above in a terminal.')
+
+def find_conda():
+    # conda of the running environment (e.g. /opt/miniconda3/bin/conda)
+    if os.environ.get('CONDA_EXE'):
+        return os.environ['CONDA_EXE']
+    conda = find_program(['conda', 'mamba'])
+    if conda is not None:
+        return conda
+    base_conda = Path(sys.prefix).parent.parent / 'bin' / 'conda' # .../miniconda3/envs/TTT -> .../miniconda3/bin/conda
+    return str(base_conda) if base_conda.exists() else None
+
+def picrust2_command_prefix(env_name):
+    # PICRUSt2 in its own conda environment: "conda run -n picrust2 ..." (output is shown live)
+    if env_name == '':
+        return []
+    return [find_conda(), 'run', '--no-capture-output', '-n', env_name]
+
+@st.cache_data(ttl=300, show_spinner='Checking the PICRUSt2 installation...')
+def check_picrust2(env_name):
+    """ Returns {program: True/False} for PICRUSt2 and all programs it needs (one check, cached for 5 minutes) """
+    if env_name != '' and find_conda() is None:
+        return {'conda': False}
+    checks = ' '.join([f'command -v {p} >/dev/null && echo "{p}:OK" || echo "{p}:MISSING";' for p in PICRUSt2_PROGRAMS])
+    checks += ' Rscript -e "library(castor)" >/dev/null 2>&1 && echo "castor (R):OK" || echo "castor (R):MISSING";'
+    checks += ' echo "VERSION: $(picrust2_pipeline.py --version 2>&1 | head -1)"'
+    try:
+        result = subprocess.run(picrust2_command_prefix(env_name) + ['bash', '-c', checks], capture_output=True, text=True, timeout=120)
+        output = result.stdout
+    except Exception:
+        output = ''
+    status = {}
+    for program in PICRUSt2_PROGRAMS + ['castor (R)']:
+        status[program] = f'{program}:OK' in output
+    # PICRUSt2 version (e.g. "PICRUSt2 2.6.4")
+    if status['picrust2_pipeline.py']:
+        version = re.search(r'VERSION:.*?(\d+)\.(\d+)\.(\d+)', output)
+        status['PICRUSt2 ≥ 2.6.4'] = version is not None and tuple(int(i) for i in version.groups()) >= PICRUSt2_MIN_VERSION
+    return status
+
+def picrust2_traits():
+    table_display_name = st.session_state['table_display_name']
+    name = table_display_name.stem
+    df_taxon_table = st.session_state['df_taxon_table'].copy()
+    df_metadata_table = st.session_state['df_metadata_table'].copy()
+    df_samples = st.session_state['df_samples']
+    threads = st.session_state['picrust2_threads']
+
+    env_name = st.session_state['picrust2_env'].strip() if st.session_state['picrust2_install'] == 'Separate conda environment' else ''
+    status = check_picrust2(env_name)
+    if not all(status.values()):
+        st.error(f'PICRUSt2 is not ready - missing: {", ".join([k for k, v in status.items() if v == False])}')
+        return
+
+    # Output folder (PICRUSt2 needs an empty/new output folder)
+    output_folder = st.session_state['active_project_path'] / 'PICRUSt2' / name
+    if output_folder.exists():
+        import shutil
+        shutil.rmtree(output_folder)
+    os.makedirs(output_folder.parent, exist_ok=True)
+
+    # Input: sequences (FASTA) and read table (TSV)
+    df = df_taxon_table[df_taxon_table[df_samples].sum(axis=1) != 0]
+    fasta_file = output_folder.parent / f'{name}_sequences.fasta'
+    with open(fasta_file, 'w') as f:
+        for hash, seq in zip(df['Hash'].values.tolist(), df['Seq'].values.tolist()):
+            f.write(f'>{hash}\n{seq}\n')
+    table_file = output_folder.parent / f'{name}_read_table.tsv'
+    read_table = df[['Hash'] + df_samples].rename(columns={'Hash': 'sequence'})
+    read_table.to_csv(table_file, sep='\t', index=False)
+
+    # Run PICRUSt2
+    # PICRUSt2 is started with a higher Python recursion limit: reading large/deep reference trees (dendropy)
+    # otherwise fails with "RecursionError: maximum recursion depth exceeded"
+    python = sys.executable if env_name == '' else 'python'
+    start_picrust2 = ("import sys, shutil, runpy; sys.setrecursionlimit(100000); "
+                      "script = shutil.which('picrust2_pipeline.py'); sys.argv = [script] + sys.argv[1:]; "
+                      "runpy.run_path(script, run_name='__main__')")
+    command = picrust2_command_prefix(env_name) + [python, '-c', start_picrust2, '-s', fasta_file, '-i', table_file, '-o', output_folder, '-p', threads]
+    returncode, log_lines = run_with_live_log(command, 'PICRUSt2 progress (this can take a while):', log_file=output_folder.parent / f'{name}_picrust2.log')
+    if returncode != 0:
+        st.error(f'PICRUSt2 failed - see the log above and "PICRUSt2/{name}_picrust2.log".')
+        return
+
+    # Per ESV: 16S copy number and NSTI (how close the ESV is to a reference genome) -> traits
+    # PICRUSt2 2.6: "combined_marker_predicted_and_nsti.tsv.gz" (best of bacteria/archaea), older versions: "marker_predicted_and_nsti.tsv.gz"
+    marker_file = output_folder / 'combined_marker_predicted_and_nsti.tsv.gz'
+    if not marker_file.exists():
+        marker_file = output_folder / 'marker_predicted_and_nsti.tsv.gz'
+    traits = ['PICRUSt2 16S copies', 'PICRUSt2 NSTI', 'PICRUSt2 domain']
+    if marker_file.exists():
+        marker_df = pd.read_csv(marker_file, sep='\t', index_col=0) # index = Hash
+        marker_df = marker_df.rename(columns={'16S_rRNA_count': 'PICRUSt2 16S copies', 'metadata_NSTI': 'PICRUSt2 NSTI', 'best_domain': 'PICRUSt2 domain'})
+        df_taxon_table = df_taxon_table.drop(columns=traits, errors='ignore')
+        for col in traits:
+            if col in marker_df.columns:
+                df_taxon_table[col] = df_taxon_table['Hash'].map(marker_df[col]).fillna('')
+        df_taxon_table = move_before_seq(df_taxon_table, [i for i in traits if i in df_taxon_table.columns])
+
+        # Export (the active table is updated)
+        export_taxon_table(table_display_name, df_taxon_table, df_metadata_table, '', st.session_state['TTT_tableformat'])
+        st.session_state['df_taxon_table'] = df_taxon_table.copy()
+        species_loc = df_taxon_table.columns.tolist().index('Species')
+        st.session_state['df_traits_table'] = df_taxon_table.columns.tolist()[species_loc+1:df_taxon_table.columns.tolist().index('Seq')]
+
+    # Per sample: predicted pathways, enzymes (EC) and KEGG orthologs (KO) -> one Excel file + one Taxon Table each
+    # sheet name: (PICRUSt2 file, description mode of add_descriptions.py, short name for the Taxon Table)
+    result_files = {
+        'Pathways (MetaCyc)': (output_folder / 'pathways_out' / 'path_abun_unstrat.tsv.gz', 'METACYC', 'MetaCyc'),
+        'Enzymes (EC)': (output_folder / 'EC_metagenome_out' / 'pred_metagenome_unstrat.tsv.gz', 'EC', 'EC'),
+        'KEGG orthologs (KO)': (output_folder / 'KO_metagenome_out' / 'pred_metagenome_unstrat.tsv.gz', 'KO', 'KO'),
+    }
+    output_xlsx = output_folder.parent / f'{name}_PICRUSt2_predictions.xlsx'
+    n_functions = {}
+    function_tables = []
+    with pd.ExcelWriter(output_xlsx, engine='xlsxwriter') as writer:
+        for sheet, (file, description_mode, short_name) in result_files.items():
+            if file.exists():
+                file = picrust2_add_descriptions(file, description_mode, env_name) # adds a "description" column (if possible)
+                result_df = pd.read_csv(file, sep='\t')
+                n_functions[sheet] = len(result_df)
+                result_df.head(1048575).to_excel(writer, sheet_name=sheet, index=False)
+                # Relative abundance: % of all predicted functions per sample (columns sum to 100)
+                sample_cols = [i for i in result_df.columns if i in df_samples]
+                relative_df = result_df.copy()
+                relative_df[sample_cols] = result_df[sample_cols].div(result_df[sample_cols].sum(axis=0).replace(0, np.nan), axis=1).fillna(0) * 100
+                relative_df.head(1048575).to_excel(writer, sheet_name=f'{sheet} %', index=False)
+                # Taxon Table (predicted abundances, not relative)
+                function_tables.append(picrust2_function_table(result_df, sheet, short_name, sample_cols, df_metadata_table))
+
+    # Summary
+    st.success('PICRUSt2 finished!')
+    if marker_file.exists():
+        n_excluded = (df_taxon_table['PICRUSt2 NSTI'] == '').sum()
+        st.info(f'The traits "PICRUSt2 16S copies" and "PICRUSt2 NSTI" were added to the active table. '
+                f'{n_excluded} {st.session_state["TTT_hash"]} got no prediction (no close reference genome, NSTI > 2, or no 16S sequence).')
+    st.write(f'Predicted functions per sample: ' + ', '.join([f'{v:,} {k}' for k, v in n_functions.items()]) + f' → "PICRUSt2/{output_xlsx.name}"')
+    st.caption('Each function is written twice: as predicted abundance (based on the read counts, corrected for the 16S copy number) '
+               'and as relative abundance (sheets ending with "%": percent of all predicted functions per sample).')
+    if function_tables != []:
+        st.write('**Function tables** (Taxon Table format, predicted abundances) - can be loaded and analysed in TTT like any Taxon Table:')
+        for output_file in function_tables:
+            st.button(f'📥 Continue with "{Path(output_file).name}"', on_click=load_new_table, args=(output_file,), key=f'load_{Path(output_file).name}')
+
+def picrust2_add_descriptions(file, description_mode, env_name):
+    # PICRUSt2 tool "add_descriptions.py": adds the names of the functions (e.g. K00001 -> alcohol dehydrogenase)
+    output_file = file.parent / file.name.replace('.tsv.gz', '_descrip.tsv.gz')
+    command = picrust2_command_prefix(env_name) + ['add_descriptions.py', '-i', str(file), '-m', description_mode, '-o', str(output_file)]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=600)
+    except Exception:
+        return file
+    return output_file if result.returncode == 0 and output_file.exists() else file
+
+def picrust2_function_table(result_df, sheet, short_name, sample_cols, df_metadata_table):
+    # One row per function: Hash + Species = function ID, Phylum = type of function, description as trait
+    # Values = predicted abundances rounded to whole numbers (like read counts), NOT relative
+    id_col = result_df.columns[0]
+    df = pd.DataFrame({'Hash': result_df[id_col].astype(str)})
+    for level in ['Phylum', 'Class', 'Order', 'Family', 'Genus', 'Species']:
+        df[level] = ''
+    df['Phylum'] = sheet
+    df['Species'] = result_df[id_col].astype(str)
+    df['Similarity'] = 100
+    if 'description' in result_df.columns:
+        df['Description'] = result_df['description'].fillna('').astype(str)
+    df['Seq'] = ''
+    for sample in sample_cols:
+        df[sample] = np.rint(pd.to_numeric(result_df[sample], errors='coerce').fillna(0)).astype(int)
+    metadata = df_metadata_table[df_metadata_table['Samples'].isin(sample_cols)]
+    return export_taxon_table(st.session_state['table_display_name'], df, metadata, f'PICRUSt2_{short_name}', st.session_state['TTT_tableformat'])
 
 ########################################################################################################################
 # ESC calculation
@@ -3760,50 +5528,37 @@ def convert_to_perlodes():
         open_file(table_display_name)
         return
 
-    # Extract relevant settings from the tool settings
-    all_reads = []
-    for sample in df_samples:
-        total_reads = df_taxon_table[sample].sum()
-        taxon_dict = {}
-        for OTU in df_taxon_table[df_taxon_cols + [sample]].values.tolist():
-            taxon = [i for i in OTU[:-1] if i != ''][-1]
-            if taxon not in taxon_dict.keys():
-                n_reads = OTU[-1]
-                if perlodes_measure == 'Presence/Absence' or perlodes_measure == 'Rel. Reads':
-                    taxon_dict[taxon] = n_reads
-                else:
-                    taxon_dict[taxon] = 1 if n_reads != 0 else 0
-            else:
-                n_reads = OTU[-1]
-                if perlodes_measure == 'Presence/Absence' or perlodes_measure == 'Rel. Reads':
-                    taxon_dict[taxon] = taxon_dict[taxon] + n_reads
-                else:
-                    add = 1 if n_reads != 0 else 0
-                    taxon_dict[taxon] = taxon_dict[taxon] + add
-        if perlodes_measure == "Presence/Absence":
-            pa_list = [1 if i != 0 else 0 for i in taxon_dict.values()]
-            all_reads.append(pa_list)
-        elif perlodes_measure == 'Rel. Reads':
-            rel_list = [i / total_reads * 100 for i in taxon_dict.values()]
-            all_reads.append(rel_list)
-        else:
-            all_reads.append(list(taxon_dict.values()))
+    # Lowest assigned taxon of each hash (e.g. the genus if the species is missing)
+    lowest_taxon = df_taxon_table[df_taxon_cols].replace('', np.nan).ffill(axis=1).iloc[:, -1]
+    df_taxon_table = df_taxon_table[lowest_taxon.notna()]
+    lowest_taxon = lowest_taxon[lowest_taxon.notna()]
+
+    # Sum up per taxon (vectorised, keeps the order of first appearance)
+    reads_per_taxon = df_taxon_table[df_samples].groupby(lowest_taxon, sort=False).sum()
+    if perlodes_measure == "Presence/Absence":
+        perlodes_values = (reads_per_taxon != 0).astype(int)
+    elif perlodes_measure == 'Rel. Reads':
+        perlodes_values = reads_per_taxon.div(df_taxon_table[df_samples].sum(axis=0), axis=1) * 100
+    else:
+        # number of hashes per taxon
+        perlodes_values = (df_taxon_table[df_samples] != 0).groupby(lowest_taxon, sort=False).sum()
 
     # create initial df
-    index = [i for i in range(1,1+len(taxon_dict.keys()))]
-    species = list(taxon_dict.keys())
+    species = perlodes_values.index.tolist()
+    index = [i for i in range(1,1+len(species))]
     perlodes_df = pd.DataFrame(species, columns=['species'])
     perlodes_df.insert(0, '', index)
-    perlodes_df = pd.concat([perlodes_df, pd.DataFrame(all_reads, index=df_samples).transpose()], axis=1)
+    perlodes_df = pd.concat([perlodes_df, perlodes_values.reset_index(drop=True)], axis=1)
 
     # convert the df to match the (complicated) perlodes input format
     columns = ['ID_ART', 'TAXON_NAME'] + df_samples
+    # (metadata values in the same order as the samples)
     # Gewässertyp
-    gewässertyp = ['Gewässertyp', ''] + df_metadata_table['Perlodes_river_type'].values.tolist()
+    gewässertyp = ['Gewässertyp', ''] + metadata_for_samples(df_metadata_table, df_samples, 'Perlodes_river_type')
     # Taxaliste
-    Taxaliste = ['Taxaliste', ''] + df_metadata_table['Perlodes_taxa_list'].values.tolist()
+    Taxaliste = ['Taxaliste', ''] + metadata_for_samples(df_metadata_table, df_samples, 'Perlodes_taxa_list')
     # Nutzung
-    Nutzung = ['Nutzung', ''] + df_metadata_table['Perlodes_usage'].values.tolist()
+    Nutzung = ['Nutzung', ''] + metadata_for_samples(df_metadata_table, df_samples, 'Perlodes_usage')
 
     taxa = [[1] + i[1:] for i in perlodes_df.values.tolist()]
     df_list = [gewässertyp] + [Taxaliste] + [Nutzung] + taxa
@@ -3817,6 +5572,122 @@ def convert_to_perlodes():
         suffix = f'{table_display_name.stem}_Haplotyes'
     export_table("Perlodes", suffix, perlodes_input_df, "xlsx", False)
     st.success(f'Wrote Perlodes input file.')
+
+## Perlodes results -> Metadata Table
+# Metrics of the Perlodes export (sheet "Metrics", column "Metric-Bezeichnung") that are added to the Metadata Table by default
+PERLODES_METRICS = ['Anzahl Taxa', 'Anzahl Gattungen', 'Anzahl Familien', 'Simpson-Index', 'Shannon-Wiener-Index', 'Margalef-Index', 'Evenness',
+    'Deutscher Saprobienindex (neu)', '- Anzahl Indikatortaxa', 'Saprobienindex (Zelinka & Marvan)',
+    '- [%] xenosaprob', '- [%] oligosaprob', '- [%] beta-mesosaprob', '- [%] alpha-mesosaprob', '- [%] polysaprob', '- [%] nicht eingestuft',
+    '- [%] xenosaprob (eingestufte Taxa = 100%)', '- [%] oligosaprob (eingestufte Taxa = 100%)', '- [%] beta-mesosaprob (eingestufte Taxa = 100%)',
+    '- [%] alpha-mesosaprob (eingestufte Taxa = 100%)', '- [%] polysaprob (eingestufte Taxa = 100%)',
+    '- [%] xenosaprob (eingestufte Taxa = 100% / AK)', '- [%] oligosaprob (eingestufte Taxa = 100% / AK)', '- [%] beta-mesosaprob (eingestufte Taxa = 100% / AK)',
+    '- [%] alpha-mesosaprob (eingestufte Taxa = 100% / AK)', '- [%] polysaprob (eingestufte Taxa = 100% / AK)',
+    'Potamon-Typie-Index (PTI)',
+    '- [%] Zonation Krenal', '- [%] Zonation Hypokrenal', '- [%] Zonation Epirhithral', '- [%] Zonation Metarhithral', '- [%] Zonation Hyporhithral',
+    '- [%] Zonation Epipotamal', '- [%] Zonation Metapotamal', '- [%] Zonation Hypopotamal', '- [%] Zonation Littoral', '- [%] Zonation Profundal',
+    '- [%] Zonation Nicht eingestuft',
+    '- [%] Zonation Krenal (eingestufte Taxa = 100%)', '- [%] Zonation Hypokrenal (eingestufte Taxa = 100%)', '- [%] Zonation Epirhithral (eingestufte Taxa = 100%)',
+    '- [%] Zonation Metarhithral (eingestufte Taxa = 100%)', '- [%] Zonation Hyporhithral (eingestufte Taxa = 100%)', '- [%] Zonation Epipotamal (eingestufte Taxa = 100%)',
+    '- [%] Zonation Metapotamal (eingestufte Taxa = 100%)', '- [%] Zonation Hypopotamal (eingestufte Taxa = 100%)', '- [%] Zonation Littoral (eingestufte Taxa = 100%)',
+    '- [%] Zonation Profundal (eingestufte Taxa = 100%)',
+    'Rhithron-Typie-Index (RTI)',
+    '- [%] Habitat Argylal', '- [%] Habitat Pelal', '- [%] Habitat Psammal', '- [%] Habitat Akal', '- [%] Habitat Lithal', '- [%] Habitat Phytal',
+    '- [%] Habitat POM', '- [%] Habitat Andere', '- [%] Habitat Nicht eingestuft',
+    '- [%] Habitat Argylal (eingestufte Taxa = 100%)', '- [%] Habitat Pelal (eingestufte Taxa = 100%)', '- [%] Habitat Psammal (eingestufte Taxa = 100%)',
+    '- [%] Habitat Akal (eingestufte Taxa = 100%)', '- [%] Habitat Lithal (eingestufte Taxa = 100%)', '- [%] Habitat Phytal (eingestufte Taxa = 100%)',
+    '- [%] Habitat POM (eingestufte Taxa = 100%)', '- [%] Habitat Andere (eingestufte Taxa = 100%)',
+    '- [%] Strömung Typ LB', '- [%] Strömung Typ LP', '- [%] Strömung Typ LR', '- [%] Strömung Typ RL', '- [%] Strömung Typ RP', '- [%] Strömung Typ RB',
+    '- [%] Strömung Typ IN', '- [%] Strömung Nicht eingestuft',
+    '- [%] Strömung Typ LB (eingestufte Taxa = 100%)', '- [%] Strömung Typ LP (eingestufte Taxa = 100%)', '- [%] Strömung Typ LR (eingestufte Taxa = 100%)',
+    '- [%] Strömung Typ RL (eingestufte Taxa = 100%)', '- [%] Strömung Typ RP (eingestufte Taxa = 100%)', '- [%] Strömung Typ RB (eingestufte Taxa = 100%)',
+    '- [%] Strömung Typ IN (eingestufte Taxa = 100%)',
+    'Rheoindex nach Banning (Abundanzen)', 'Rheoindex nach Banning (HK)',
+    '- [%] Ernährung Zerkleinerer', '- [%] Ernährung Sedimentfresser', '- [%] Ernährung Weidegänger', '- [%] Ernährung aktive Filtrierer',
+    '- [%] Ernährung passive Filtrierer', '- [%] Ernährung Holzfresser', '- [%] Ernährung Räuber', '- [%] Ernährung Zellstecher', '- [%] Ernährung Parasiten',
+    '- [%] Ernährung Andere', '- [%] Ernährung Nicht eingestuft',
+    '- [%] Ernährung Zerkleinerer (eingestufte Taxa = 100%)', '- [%] Ernährung Sedimentfresser (eingestufte Taxa = 100%)', '- [%] Ernährung Weidegänger (eingestufte Taxa = 100%)',
+    '- [%] Ernährung aktive Filtrierer (eingestufte Taxa = 100%)', '- [%] Ernährung passive Filtrierer (eingestufte Taxa = 100%)', '- [%] Ernährung Holzfresser (eingestufte Taxa = 100%)',
+    '- [%] Ernährung Räuber (eingestufte Taxa = 100%)', '- [%] Ernährung Zellstecher (eingestufte Taxa = 100%)', '- [%] Ernährung Parasiten (eingestufte Taxa = 100%)',
+    '- [%] Ernährung Andere (eingestufte Taxa = 100%)',
+    'Verhältnis aktive/passive Filtrierer', 'Rithron-Ernährungstypen-Index (RETI)',
+    '- [%] Fortbewegung schwebend/treibend', '- [%] Fortbewegung schwimmend/tauchend', '- [%] Fortbewegung kriechend/laufend', '- [%] Fortbewegung grabend/bohrend',
+    '- [%] Fortbewegung (semi)sessil', '- [%] Fortbewegung Andere (z.B. kletternd)', '- [%] Fortbewegung Nicht eingestuft',
+    '- [%] Fortbewegung schwebend/treibend (eingestufte Taxa = 100%)', '- [%] Fortbewegung schwimmend/tauchend (eingestufte Taxa = 100%)',
+    '- [%] Fortbewegung kriechend/laufend (eingestufte Taxa = 100%)', '- [%] Fortbewegung grabend/bohrend (eingestufte Taxa = 100%)',
+    '- [%] Fortbewegung (semi)sessil (eingestufte Taxa = 100%)', '- [%] Fortbewegung Andere (z.B. kletternd) (eingestufte Taxa = 100%)',
+    '- [%] Salinität Süßwasser (< 0,5 ‰)', '- [%] Salinität oligohalin (0,5 - 5‰)', '- [%] Salinität mesohalin (5 - 18 ‰)', '- [%] Salinität polyhalin (18 - 30 ‰)',
+    '- [%] Salinität euhalin (> 30 ‰)', '- [%] Salinität Nicht eingestuft',
+    '- [%] Salinität Süßwasser (< 0,5 ‰) (eingestufte Taxa = 100%)', '- [%] Salinität oligohalin (0,5 - 5‰) (eingestufte Taxa = 100%)',
+    '- [%] Salinität mesohalin (5 - 18 ‰) (eingestufte Taxa = 100%)', '- [%] Salinität polyhalin (18 - 30 ‰) (eingestufte Taxa = 100%)',
+    '- [%] Salinität euhalin (> 30 ‰) (eingestufte Taxa = 100%)',
+    'Lake-Outlet-Index (LTI)', '- Neozoenanteil', '- wärmeliebende Neozoen', '- Anzahl tFG-Taxa', '- SPEAR-Index', '- SPEAR-Index normiert', '- SPEAR-Klasse',
+    '- #Porifera', '- #Coelenterata', '- #Bryozoa', '- #Turbellaria', '- #Gastropoda', '- #Bivalvia', '- #Oligochaeta', '- #Hirudinea', '- #Polychaeta',
+    '- #Crustacea', '- #Ephemeroptera', '- #Odonata', '- #Plecoptera', '- #Heteroptera', '- #Coleoptera', '- #Planipennia', '- #Megaloptera',
+    '- #Trichoptera', '- #Lepidoptera', '- #Diptera', '- #EPT', '- #EPTCBO',
+    '- [%] Porifera', '- [%] Coelenterata', '- [%] Bryozoa', '- [%] Turbellaria', '- [%] Gastropoda', '- [%] Bivalvia', '- [%] Oligochaeta', '- [%] Hirudinea',
+    '- [%] Polychaeta', '- [%] Crustacea', '- [%] Ephemeroptera', '- [%] Odonata', '- [%] Plecoptera', '- [%] Heteroptera', '- [%] Coleoptera',
+    '- [%] Planipennia', '- [%] Megaloptera', '- [%] Trichoptera', '- [%] Lepidoptera', '- [%] Diptera', '- [%] EPT', '- [%] EPT (HK)'] + \
+    [f'- KLIWA-Index (Typ {t}){k}' for k in ['_kont', ''] for t in ['1.1 / 2.1 / 3.1', '1.2 / 2.2 / 3.2', '4', '5', '5.1', '6 / 6_K', '7', '9', '9.1 / 9.1_K', '9.2',
+                                                                      '10', '11', '12', '14', '15', '15_groß', '16', '17', '18', '19', '20']]
+
+def perlodes_metric_name(metric):
+    # Readable column names for the Metadata Table, e.g.
+    # '- [%] Habitat Pelal' -> 'Perlodes Habitat Pelal [%]' | '- #EPT' -> 'Perlodes EPT [n]' | '- KLIWA-Index (Typ 4)_kont' -> 'Perlodes KLIWA-Index (Typ 4) kontinuierlich'
+    name = str(metric).strip()
+    unit = ''
+    if name.startswith('- '):
+        name = name[2:].strip()
+    if name.startswith('[%] '):
+        name, unit = name[4:].strip(), ' [%]'
+    elif name.startswith('#'):
+        name, unit = name[1:].strip(), ' [n]'
+    if name.endswith('_kont'):
+        name = name[:-5] + ' kontinuierlich'
+    return f'Perlodes {name}{unit}'
+
+def perlodes_to_number(value):
+    # Perlodes values can be numbers, text ('2,35') or classes (e.g. SPEAR-Klasse) -> number if possible, otherwise the text
+    try:
+        return float(str(value).replace(',', '.'))
+    except ValueError:
+        return value
+
+def import_perlodes_results(perlodes_file, metrics):
+    df_taxon_table = st.session_state['df_taxon_table'].copy()
+    df_metadata_table = st.session_state['df_metadata_table'].copy()
+    df_samples = st.session_state['df_samples']
+    table_display_name = st.session_state['table_display_name']
+
+    # Perlodes export: one row per metric, one column per sample
+    df = pd.read_excel(perlodes_file, sheet_name='Metrics').fillna('')
+    df = df[df['Metric-Bezeichnung'].isin(metrics)].drop_duplicates(subset='Metric-Bezeichnung')
+    df_metrics = df.set_index('Metric-Bezeichnung').transpose() # one row per sample, one column per metric
+    df_metrics.columns.name = None
+
+    # Only the samples of the Taxon Table (other columns of the export are ignored)
+    found_samples = [i for i in df_metrics.index if i in df_samples]
+    missing_samples = [i for i in df_samples if i not in df_metrics.index]
+    if found_samples == []:
+        st.error('None of the samples of your Taxon Table were found in the Perlodes export. Please check the sample names.')
+        return
+    df_metrics = df_metrics.loc[found_samples]
+
+    # Add the metrics to the Metadata Table (old Perlodes columns with the same name are replaced)
+    new_columns = []
+    for metric in df_metrics.columns:
+        column = perlodes_metric_name(metric)
+        values = df_metrics[metric].map(perlodes_to_number)
+        df_metadata_table[column] = df_metadata_table['Samples'].map(values).fillna('')
+        new_columns.append(column)
+
+    # Export (the active table is updated)
+    export_taxon_table(table_display_name, df_taxon_table, df_metadata_table, '', st.session_state['TTT_tableformat'])
+    st.session_state['df_metadata_table'] = df_metadata_table.copy()
+    st.session_state['df_metadata_table_editor'] = df_metadata_table.copy()
+    st.success(f'Added {len(new_columns)} Perlodes metrics for {len(found_samples)} samples to the Metadata Table.')
+    if missing_samples != []:
+        st.warning(f'{len(missing_samples)} samples were not found in the Perlodes export: {", ".join(missing_samples)}')
+    st.dataframe(df_metadata_table[['Samples'] + new_columns], hide_index=True)
 
 def calculate_diathor_index():
     # Tables & Samples
@@ -3871,16 +5742,19 @@ def calculate_diathor_index():
     st.success(f'Wrote Diathor input file.')
 
     ## Calculate Diathor
-    st.info('Diathor output progress is printed to the terminal.')
     output_folder = diathor_csv.parent.joinpath(diathor_csv.stem)
     os.makedirs(output_folder, exist_ok=True)
     output_xlsx = output_folder.joinpath(str(diathor_csv.name).replace('.csv', '.xlsx'))
     log_txt = Path(str(output_xlsx).replace('.xlsx', '.log'))
-    f = open(log_txt, 'w')
     path_to_ttt = Path(__file__).resolve().parent
     script_path = path_to_ttt / 'Rscripts' / 'diathor.R'
-    subprocess.call(['Rscript', script_path, '-i', diathor_csv, '-o', output_xlsx], stderr=f)
-    f.close()
+    if find_program(['Rscript']) is None:
+        st.error('R (Rscript) was not found. Please install R to calculate the Diathor indices.')
+        return
+    returncode, log_lines = run_with_live_log(['Rscript', script_path, '-i', diathor_csv, '-o', output_xlsx], 'Diathor progress:', log_file=log_txt)
+    if returncode != 0:
+        st.error(f'Diathor failed - see the log above and "{log_txt.name}".')
+        return
     st.success(f'Finished Diathor calculations.')
 
 def calculate_efi_index():
@@ -3944,7 +5818,7 @@ def calculate_efi_index():
     # collect species
     i = 1
     efi_df_values = []
-    for sample in df_samples:
+    for sample in stqdm(samples, desc='Preparing EFI input'): # only samples with complete EFI metadata
         if efi_measure == 'Presence/Absence' or efi_measure == 'Rel. Reads':
             taxon_dict = {}
             total_reads = df_taxon_table[sample].sum()
@@ -4003,17 +5877,15 @@ def calculate_efi_index():
     os.makedirs(active_project_path / "EFI", exist_ok=True)
     efi_results_xlsx = active_project_path / "EFI" / f"{name}_{table_name}_results.xlsx"
     efi_log = active_project_path / "EFI" / f"{name}_{table_name}.log"
-    f = open(efi_log, 'w')
     script_path = path_to_ttt / 'Rscripts' / 'EFI.R'
     efi_directory = path_to_ttt / 'Rscripts'
-    subprocess.call([
-        'Rscript',
-        script_path,
-        '-d', efi_directory,
-        '-i', efi_xlsx,
-        '-o', efi_results_xlsx
-    ], stderr=f)
-    f.close()
+    if find_program(['Rscript']) is None:
+        st.error('R (Rscript) was not found. Please install R to calculate the EFI.')
+        return
+    returncode, log_lines = run_with_live_log(['Rscript', script_path, '-d', efi_directory, '-i', efi_xlsx, '-o', efi_results_xlsx], 'EFI progress:', log_file=efi_log)
+    if returncode != 0:
+        st.error(f'EFI calculation failed - see the log above and "{efi_log.name}".')
+        return
     st.success(f'Finished EFI calculations!')
 
 ########################################################################################################################
@@ -4093,468 +5965,680 @@ directories_to_create, available_templates_list, available_clustering_units, plo
 path_to_ttt = Path(__file__).resolve().parent
 user_preferences_xlsx = path_to_ttt.joinpath('user_preferences.xlsx')
 
-TTT_input_path_to_projects = ""
-if user_preferences_xlsx.exists():
-    user_data_df = pd.read_excel(user_preferences_xlsx).fillna('')
-    TTT_input_path_to_projects = user_data_df[user_data_df['Variable'] == 'TTT_input_path_to_projects']['Value'].values.tolist()[0]
-    TTT_tableformat = user_data_df[user_data_df['Variable'] == 'TTT_tableformat']['Value'].values.tolist()[0]
-    TTT_height = user_data_df[user_data_df['Variable'] == 'TTT_height']['Value'].values.tolist()[0]
-    TTT_width = user_data_df[user_data_df['Variable'] == 'TTT_width']['Value'].values.tolist()[0]
-    TTT_showlegend = user_data_df[user_data_df['Variable'] == 'TTT_showlegend']['Value'].values.tolist()[0]
-    TTT_template = user_data_df[user_data_df['Variable'] == 'TTT_template']['Value'].values.tolist()[0]
-    TTT_fontsize = user_data_df[user_data_df['Variable'] == 'TTT_fontsize']['Value'].values.tolist()[0]
-    TTT_hash = user_data_df[user_data_df['Variable'] == 'TTT_hash']['Value'].values.tolist()[0]
-    TTT_scattersize = user_data_df[user_data_df['Variable'] == 'TTT_scattersize']['Value'].values.tolist()[0]
-    TTT_linewidth = user_data_df[user_data_df['Variable'] == 'TTT_linewidth']['Value'].values.tolist()[0]
-    TTT_jitter = user_data_df[user_data_df['Variable'] == 'TTT_jitter']['Value'].values.tolist()[0]
-    TTT_color1 = user_data_df[user_data_df['Variable'] == 'TTT_color1']['Value'].values.tolist()[0]
-    TTT_color2 = user_data_df[user_data_df['Variable'] == 'TTT_color2']['Value'].values.tolist()[0]
-    TTT_color3 = user_data_df[user_data_df['Variable'] == 'TTT_color3']['Value'].values.tolist()[0]
-    TTT_colorsequence = user_data_df[user_data_df['Variable'] == 'TTT_colorsequence']['Value'].values.tolist()[0]
-    TTT_colorscale = user_data_df[user_data_df['Variable'] == 'TTT_colorscale']['Value'].values.tolist()[0]
+########################################################################################################################
+# Settings
+# The settings are loaded only ONCE per session (from user_preferences.xlsx) and then kept in the session state.
+# They can be changed on the "Settings" page.
+
+default_settings = {
+    'TTT_input_path_to_projects': '',
+    'TTT_tableformat': '.xlsx',
+    'TTT_height': 800,
+    'TTT_width': 800,
+    'TTT_showlegend': True,
+    'TTT_template': 'TaxonTableTools',
+    'TTT_fontsize': 15,
+    'TTT_hash': 'ESVs',
+    'TTT_scattersize': 10,
+    'TTT_linewidth': 2,
+    'TTT_jitter': 0.3,
+    'TTT_color1': 'navy',
+    'TTT_color2': 'teal',
+    'TTT_color3': 'orange',
+    'TTT_colorsequence': 'Light24',
+    'TTT_colorscale': 'viridis',
+    'TTT_xgrid': True,
+    'TTT_ygrid': True
+}
+
+if 'TTT_settings_loaded' not in st.session_state:
+    user_settings = {}
+    if user_preferences_xlsx.exists():
+        try:
+            user_data_df = pd.read_excel(user_preferences_xlsx).fillna('')
+            user_settings = dict(zip(user_data_df['Variable'], user_data_df['Value']))
+        except Exception:
+            st.warning('Could not read the user preferences - using default settings.')
+
+    for key, default_value in default_settings.items():
+        value = user_settings.get(key, default_value)
+        # use the same type as the default value (e.g. Excel can store 1 as True)
+        try:
+            if isinstance(default_value, bool):
+                value = str(value).lower() in ['true', '1']
+            elif isinstance(default_value, int):
+                value = int(value)
+            elif isinstance(default_value, float):
+                value = float(value)
+            else:
+                value = str(value)
+        except Exception:
+            value = default_value
+        st.session_state[key] = value
+
+    # check that the saved values are still valid options
+    if st.session_state['TTT_template'] not in available_templates_list: st.session_state['TTT_template'] = default_settings['TTT_template']
+    if st.session_state['TTT_hash'] not in available_clustering_units: st.session_state['TTT_hash'] = default_settings['TTT_hash']
+    if st.session_state['TTT_color1'] not in plotly_colors: st.session_state['TTT_color1'] = default_settings['TTT_color1']
+    if st.session_state['TTT_color2'] not in plotly_colors: st.session_state['TTT_color2'] = default_settings['TTT_color2']
+    if st.session_state['TTT_color3'] not in plotly_colors: st.session_state['TTT_color3'] = default_settings['TTT_color3']
+    if st.session_state['TTT_colorsequence'] not in available_colorsequences: st.session_state['TTT_colorsequence'] = default_settings['TTT_colorsequence']
+    if st.session_state['TTT_colorscale'] not in available_colorscales: st.session_state['TTT_colorscale'] = default_settings['TTT_colorscale']
+    if st.session_state['TTT_tableformat'] not in ['.xlsx', '.h5']: st.session_state['TTT_tableformat'] = '.xlsx'
+
+    st.session_state['TTT_settings_loaded'] = True
+
+TTT_hash = st.session_state['TTT_hash']
+
+TTT_config = {
+    "displaylogo": False,  # remove plotly logo
+    "toImageButtonOptions": {
+        "format": "svg",  # png, svg, jpeg, webp
+        "filename": "TTT_plot",
+        "height": st.session_state['TTT_height'],
+        "width": st.session_state['TTT_width']
+    },
+    "modeBarButtonsToRemove": [
+        "lasso2d",
+        "select2d"
+    ]}
+st.session_state['TTT_config'] = TTT_config
 
 ########################################################################################################################
+# Load Taxon Table
+
+@st.cache_data(show_spinner='Loading Taxon Table...', max_entries=5)
+def read_taxon_table(table_path, modification_time):
+    # cached: loading the same (unchanged) table again is instant
+    # modification_time makes sure that a changed file is loaded again
+    if str(table_path).endswith('.xlsx'):
+        sheets = pd.read_excel(table_path, sheet_name=['Taxon Table', 'Metadata Table']) # read both sheets at once
+        df_taxon_table = sheets['Taxon Table'].fillna('')
+        df_metadata_table = sheets['Metadata Table'].fillna('')
+    else:
+        df_taxon_table = pd.read_hdf(table_path, key='Taxon Table').fillna('')
+        df_metadata_table = pd.read_hdf(table_path, key='Metadata Table').fillna('')
+    return df_taxon_table, df_metadata_table
+
+def load_taxon_table(active_taxontable_file):
+    active_taxontable_file = Path(active_taxontable_file)
+    st.session_state['TTT_load_messages'] = []
+
+    # remove the previous table and all results that belong to it
+    for key in ['df_taxon_table', 'table_display_name', 'df_metadata_table', 'df_samples', 'df_traits_table', 'df_hashes',
+                'df_taxon_table_editor', 'df_metadata_table_editor', 'pcoa_df', 'pcoa_distance_matrix_df',
+                'pcoa_explained_variance_df', 'pcoa_explained_variance_dict', 'nmds_df', 'nmds_stress']:
+        st.session_state.pop(key, None)
+
+    try:
+        df_taxon_table, df_metadata_table = read_taxon_table(str(active_taxontable_file), active_taxontable_file.stat().st_mtime)
+    except Exception as e:
+        st.session_state['TTT_load_messages'].append(('error', f'Could not read the table: {e}'))
+        return
+
+    # Check the required columns
+    missing_cols = [i for i in ['Hash', 'Species', 'Similarity', 'Seq'] if i not in df_taxon_table.columns]
+    if missing_cols != [] or 'Samples' not in df_metadata_table.columns:
+        st.session_state['TTT_load_messages'].append(('error', f'⚠️ Missing columns: {", ".join(missing_cols + ([] if "Samples" in df_metadata_table.columns else ["Samples (Metadata Table)"]))}'))
+        return
+
+    # Taxon Table cols
+    hash_loc = df_taxon_table.columns.tolist().index('Hash')
+    species_loc = df_taxon_table.columns.tolist().index('Species')
+    taxa_cols = df_taxon_table.columns.tolist()[hash_loc+1:species_loc+1]
+    taxon_string = (df_taxon_table[taxa_cols].astype(str).agg(";".join, axis=1))
+    similarity_loc = df_taxon_table.columns.get_loc("Similarity") + 1
+    if 'Taxon' not in df_taxon_table.columns.tolist():
+        df_taxon_table.insert(similarity_loc, "Taxon", taxon_string)
+
+    # Samples -> df_samples
+    seq_loc = df_taxon_table.columns.tolist().index('Seq')
+    taxontable_samples = df_taxon_table.columns.tolist()[seq_loc+1:]
+    metadata_samples = df_metadata_table['Samples'].values.tolist()
+
+    check_samples = [isinstance(i, (int, float)) for i in metadata_samples + taxontable_samples]
+    if True in check_samples:
+        st.session_state['TTT_load_messages'].append(('error', '⚠️ Your sample names cannot be float or int values! Please change your sample names to strings (non-numeric) ⚠️'))
+        return
+
+    # The Metadata Table defines the sample order - but only samples that are present in the Taxon Table can be used
+    missing_in_table = [i for i in metadata_samples if i not in taxontable_samples]
+    missing_in_metadata = [i for i in taxontable_samples if i not in metadata_samples]
+    if missing_in_table != []:
+        st.session_state['TTT_load_messages'].append(('warning', f'{len(missing_in_table)} sample(s) of the Metadata Table are missing in the Taxon Table and are ignored: {", ".join(missing_in_table[:5])}'))
+        df_metadata_table = df_metadata_table[df_metadata_table['Samples'].isin(taxontable_samples)].reset_index(drop=True)
+    if missing_in_metadata != []:
+        st.session_state['TTT_load_messages'].append(('warning', f'{len(missing_in_metadata)} sample(s) of the Taxon Table are missing in the Metadata Table and are ignored: {", ".join(missing_in_metadata[:5])}'))
+    df_samples = df_metadata_table['Samples'].values.tolist()
+
+    # Reads must be numbers
+    numeric_reads = df_taxon_table[df_samples].apply(pd.to_numeric, errors='coerce')
+    if not numeric_reads.notna().all().all():
+        st.session_state['TTT_load_messages'].append(('error', '⚠️ Your read table seems to include non-numeric values! Please check your Taxon Table! ⚠️'))
+        return
+
+    # Update session state
+    st.session_state['table_display_name'] = active_taxontable_file
+    st.session_state['taxa_cols'] = taxa_cols
+    st.session_state['df_taxon_table'] = df_taxon_table
+    st.session_state['df_metadata_table'] = df_metadata_table
+    st.session_state['df_samples'] = df_samples
+    # Traits -> df_traits_table
+    st.session_state['df_traits_table'] = df_taxon_table.columns.tolist()[species_loc+1:seq_loc]
+    # Hashes -> df_hashes
+    st.session_state['df_hashes'] = df_taxon_table['Hash']
+    # Taxon columns
+    st.session_state['df_taxon_cols'] = ['Kingdom', 'Phylum', 'Class', 'Order', 'Family', 'Genus', 'Species']
+
+def table_loaded():
+    # Pages that need a Taxon Table show this hint
+    if 'df_taxon_table' in st.session_state and 'table_display_name' in st.session_state:
+        return True
+    st.warning('Please load a Taxon Table first: select a table in the sidebar and click "📥 Load Table".')
+    return False
+
+########################################################################################################################
+# Sidebar: Project & Table selection
 
 with st.sidebar:
-    # Get user input
+    st.markdown(f"### TaxonTableTools v{TTT_version}" if TTT_version else "### TaxonTableTools2")
+    check_package_update(["taxontabletools2"])
+
     #####################################
-    st.write(""" ## Working directory """)
-
-    TTT_input_path_to_projects = Path(st.text_input('📂 Enter Path to APSCALE Projects', value=TTT_input_path_to_projects))
-    st.session_state['TTT_input_path_to_projects'] = TTT_input_path_to_projects
+    # Working directory
+    TTT_input_path_to_projects = Path(st.session_state['TTT_input_path_to_projects'])
     path_to_projects = TTT_input_path_to_projects / 'TTT_projects'
+    valid_path = st.session_state['TTT_input_path_to_projects'] != '' and TTT_input_path_to_projects.exists()
 
-    if not TTT_input_path_to_projects.exists() or TTT_input_path_to_projects == Path(''):
-        st.error(f'Please enter PATH to a valid folder!')
+    with st.expander('📂 Working directory', expanded=not path_to_projects.exists()):
+        new_path = st.text_input('Path to your APSCALE projects folder:', value=st.session_state['TTT_input_path_to_projects'], key='w_TTT_input_path_to_projects')
+        if new_path != st.session_state['TTT_input_path_to_projects']:
+            st.session_state['TTT_input_path_to_projects'] = new_path
+            st.rerun()
+        st.caption('Save this path on the ⚙️ Settings page to use it next time.')
+
+    if not valid_path:
+        st.error(f'Please enter the PATH to a valid folder!')
 
     elif not path_to_projects.exists():
-        st.warning(f'Could not find a "TTT_project" folder here: "{path_to_projects}"')
+        st.warning(f'Could not find a "TTT_projects" folder here: "{path_to_projects}"')
         if st.button('Create "TTT_projects" folder', width='stretch'):
-            os.makedirs(path_to_projects, exist_ok=True)
-            os.makedirs(path_to_projects / 'Default_project', exist_ok=True)
             os.makedirs(path_to_projects / 'Default_project' / 'Import', exist_ok=True)
             os.makedirs(path_to_projects / 'Default_project' / 'TaXon_tables', exist_ok=True)
-            st.success(f'New project Default_project was created!')
-            st.success(f'Created "TTT_project" folder at: "{path_to_projects}"')
+            st.success(f'Created "TTT_projects" folder at: "{path_to_projects}"')
             st.rerun()
+
     else:
-        # Collect all projects
-        projects_dict = {Path(i).name: Path(i) for i in sorted(glob.glob(str(path_to_projects / '*')))}
-
-        if st.button("🔄 Refresh files and folders", width='stretch'):
-            st.session_state.pop("df_taxon_table", None)
-            st.session_state.pop("df_taxon_table_uniq", None)
-            st.session_state.pop("df_metadata_table", None)
-            st.session_state.pop("df_samples", None)
-            st.session_state.pop("df_traits_table", None)
-            st.session_state.pop("df_hashes", None)
-
         #####################################
-        st.write(""" ## Project folders """)
+        st.write(""" #### 🗂️ Project """)
 
-        # Select project folder
-        available_projects_list = list(projects_dict.keys())
-        available_projects_list = st.selectbox(label='📂 Select a TTT project', options=available_projects_list, key='active_project', index=0)
+        # Collect all projects
+        projects_dict = {Path(i).name: Path(i) for i in sorted(glob.glob(str(path_to_projects / '*'))) if Path(i).is_dir()}
+
+        # Select project folder (a newly created project is selected automatically)
+        if 'TTT_new_project' in st.session_state:
+            st.session_state['active_project'] = st.session_state.pop('TTT_new_project')
+        st.selectbox(label='Active project:', options=list(projects_dict.keys()), key='active_project')
+
+        if st.session_state['active_project'] is not None:
+            active_project_path = path_to_projects / st.session_state['active_project']
+            st.session_state['active_project_path'] = active_project_path
 
         # Create a new project
-        new_project_name = st.text_input(label='Enter name of new project', key='new_project_name')
-        if st.button('⚙️ Create new TTT project', width='stretch'):
-            if new_project_name != '':
-                os.makedirs(path_to_projects / new_project_name, exist_ok=True)
-                os.makedirs(path_to_projects / new_project_name / 'Import', exist_ok=True)
-                os.makedirs(path_to_projects / new_project_name / 'TaXon_tables', exist_ok=True)
-                st.success(f'New project {new_project_name} was created!')
-                st.rerun()
+        with st.expander('➕ Create new project'):
+            new_project_name = st.text_input(label='Name of the new project:', key='new_project_name')
+            if st.button('⚙️ Create project', width='stretch'):
+                if new_project_name != '':
+                    os.makedirs(path_to_projects / new_project_name / 'Import', exist_ok=True)
+                    os.makedirs(path_to_projects / new_project_name / 'TaXon_tables', exist_ok=True)
+                    st.session_state['TTT_new_project'] = new_project_name
+                    st.rerun()
+                else:
+                    st.error('Please enter a valid project name!')
+
+        if 'active_project_path' in st.session_state:
+            active_project_path = st.session_state['active_project_path']
+
+            col1, col2 = st.columns(2)
+            with col1:
+                if st.button('📂 Open folder', width='stretch', help='Open the project folder'):
+                    open_folder(active_project_path)
+            with col2:
+                # all folders and files are collected again on every rerun -> this button makes new/copied files visible
+                if st.button('🔄 Refresh', width='stretch', help='Refresh files and folders (e.g. after copying new files into the project)'):
+                    st.rerun()
+
+            #####################################
+            st.write(""" #### 📄 Taxon Table """)
+
+            # Collect available Files (.xlsx and .h5, skip temp files starting with ~ or ending with .tmp)
+            taxon_tables_path = active_project_path / 'TaXon_tables'
+            available_taxontables_dict = {f.name: f for f in taxon_tables_path.glob("*") if f.suffix in (".xlsx", ".h5") and not f.name.startswith("~") and not f.name.endswith(".tmp")}
+
+            if available_taxontables_dict == {}:
+                st.info('No Taxon Tables found. Please create a Taxon Table first ("🧬 Create Taxon Table").')
+
             else:
-                st.error('Please enter a valid project name!')
+                st.selectbox(label='Select a Taxon Table:', options=sorted(available_taxontables_dict.keys()), key='selected_table_xlsx')
+                active_taxontable_file = available_taxontables_dict[st.session_state['selected_table_xlsx']]
+                st.session_state['taxon_table_xlsx'] = active_taxontable_file
 
-        # Select TTT project
-        active_project_path = path_to_projects / st.session_state['active_project']
-        st.session_state['active_project_path'] = active_project_path
-        if st.button('🗂️ Open Active Project', width='stretch'):
-            open_folder(active_project_path)
+                if st.button('📥 Load Table', type='primary', width='stretch'):
+                    load_taxon_table(active_taxontable_file)
 
-        # Select Table
-        st.write(""" ## Taxon Tables """)
-
-        # Collect available Files
-        taxon_tables_path = active_project_path / 'TaXon_tables'
-        # collect all .xlsx and .h5 files, skip temp files starting with ~ or ending with .tmp
-        available_taxontables_list = [str(f) for f in taxon_tables_path.glob("*") if f.suffix in (".xlsx", ".h5") and not f.name.startswith("~") and not f.name.endswith(".tmp")]
-
-        if available_taxontables_list == []:
-            st.info('Please first create a Taxon Table!')
-
-        else:
-
-            if st.button('🔄 Refresh Available Tables', width='stretch'):
-                available_taxontables_list = [str(f) for f in taxon_tables_path.glob("*") if
-                                              f.suffix in (".xlsx", ".h5") and not f.name.startswith(
-                                                  "~") and not f.name.endswith(".tmp")]
-            available_taxontables_dict = {Path(i).name:Path(i) for i in available_taxontables_list}
-            st.selectbox(label='Select a TaXon table:', options=sorted(available_taxontables_dict.keys()), key='selected_table_xlsx', index=0)
-
-            # Select Taxon Table
-            active_taxontable_file = available_taxontables_dict[st.session_state['selected_table_xlsx']]
-
-            # Update session state
-            st.session_state['taxon_table_xlsx'] = Path(active_taxontable_file)
-            if st.button('📥 Load Table', type='primary', width='stretch'):
-                # Update table name for display
-                st.session_state['table_display_name'] = Path(active_taxontable_file)
-
-                # Taxon Table -> df_taxon_table
-                if st.session_state['table_display_name'].suffix == '.xlsx':
-                    df_taxon_table = pd.read_excel(active_taxontable_file, sheet_name='Taxon Table').fillna('')
-                else:
-                    df_taxon_table = pd.read_hdf(active_taxontable_file, key='Taxon Table').fillna('')
-
-                # Taxon Table cols
-                hash_loc = df_taxon_table.columns.tolist().index('Hash')
-                species_loc = df_taxon_table.columns.tolist().index('Species')
-                taxa_cols = df_taxon_table.columns.tolist()[hash_loc+1:species_loc+1]
-                st.session_state['taxa_cols'] = taxa_cols
-                taxon_string = (df_taxon_table[taxa_cols].astype(str).agg(";".join, axis=1))
-                similarity_loc = df_taxon_table.columns.get_loc("Similarity") + 1
-                if 'Taxon' not in df_taxon_table.columns.tolist():
-                    df_taxon_table.insert(similarity_loc, "Taxon", taxon_string)
-                st.session_state['df_taxon_table'] = df_taxon_table
-
-                # Metadata Table -> df_metadata_table
-                if st.session_state['table_display_name'].suffix == '.xlsx':
-                    st.session_state['df_metadata_table'] = pd.read_excel(active_taxontable_file, sheet_name='Metadata Table').fillna('')
-                else:
-                    st.session_state['df_metadata_table'] = pd.read_hdf(active_taxontable_file, key='Metadata Table').fillna('')
-
-                # Samples -> df_samples
-                seq_loc = st.session_state['df_taxon_table'].columns.tolist().index('Seq')
-                taxontable_samples = st.session_state['df_taxon_table'].columns.tolist()[seq_loc+1:]
-                metadata_samples = st.session_state['df_metadata_table']['Samples'].values.tolist()
-                st.session_state['df_samples'] = metadata_samples
-                species_loc = st.session_state['df_taxon_table'].columns.tolist().index('Species')
-                # Traits -> df_traits_table
-                st.session_state['df_traits_table'] = st.session_state['df_taxon_table'].columns.tolist()[species_loc+1:seq_loc]
-                # Hashes -> df_hashes
-                st.session_state['df_hashes'] = st.session_state['df_taxon_table']['Hash']
-                # Taxon columns
-                st.session_state['df_taxon_cols'] = ['Kingdom', 'Phylum', 'Class', 'Order', 'Family', 'Genus', 'Species']
-
-                if check_reads() == False:
-                    st.error('⚠️ Your read table seems to include non-numeric values! Please check your Taxon Table! ⚠️')
-                    del st.session_state["df_taxon_table"]
-                    del st.session_state["table_display_name"]
-
-                check_samples = [type(i)==int for i in metadata_samples]
-                if True in check_samples:
-                    st.error('⚠️ Your sample names cannot be float or int values! Please change your sample names to strings (non-numeric) ⚠️')
-                    del st.session_state["df_taxon_table"]
-                    del st.session_state["table_display_name"]
-
-                # Delete editor tables
-                st.session_state.pop('df_taxon_table_editor', None)
-                st.session_state.pop('df_metadata_table_editor', None)
+                # Messages from loading
+                for message_type, message in st.session_state.get('TTT_load_messages', []):
+                    if message_type == 'error':
+                        st.error(message)
+                    else:
+                        st.warning(message)
 
             if 'df_taxon_table' in st.session_state and 'table_display_name' in st.session_state:
-                st.success(f'Active table: {st.session_state["table_display_name"].stem}')
-                if st.button('📄 Open Active Table', width='stretch'):
+                st.success(f'**Active table:** {st.session_state["table_display_name"].name}')
+                st.caption(f'{len(st.session_state["df_samples"])} samples · {len(st.session_state["df_taxon_table"]):,} {TTT_hash}')
+                if st.button('📄 Open active table', width='stretch'):
                     open_file(st.session_state["table_display_name"])
             else:
                 st.warning(f'No active table.')
 
-            ################################################################################################################
-            st.write(""" # Settings """)
+########################################################################################################################
+# Metadata Comparison: compare up to three Metadata Table columns (2 columns: box/violin/scatter/bar, 3 columns: 3D scatter)
 
-            ################################################################################################################
-            st.write(""" ### Table Format """)
-            TTT_tableformat = st.selectbox(label="Select Taxon Table Export Format:", options=[".xlsx", ".h5"], index=[".xlsx", ".h5"].index(TTT_tableformat), key="TTT_tableformat", help=format_help_text)
+def metadata_values(df, column):
+    # numbers if the whole column is numeric, otherwise text (categories)
+    numeric = pd.to_numeric(df[column], errors='coerce')
+    if numeric.notna().all():
+        return numeric
+    return df[column].astype(str)
 
-            ################################################################################################################
-            st.write(""" ### Presentation """)
-            # PLOT HEIGHT
-            st.session_state['TTT_height'] = st.sidebar.number_input('Height', 400, 4000, TTT_height)
-            # PLOT WIDTH
-            st.session_state['TTT_width'] = st.sidebar.number_input('Width', 400, 4000, TTT_width)
-            # SHOW LEGEND
-            st.session_state['TTT_showlegend'] = st.sidebar.selectbox('Show legend', [True, False], index=[True, False].index(TTT_showlegend))
-            # TEMPLATE
-            st.session_state['TTT_template'] = st.sidebar.selectbox('Layout', available_templates_list, index=available_templates_list.index(TTT_template))
-            # FONT_SIZE
-            st.session_state['TTT_fontsize'] = st.sidebar.slider('Font size', 6, 30, TTT_fontsize)
-            # CLUSTERING UNIT
-            st.session_state['TTT_hash'] = st.sidebar.selectbox('Clustering unit (hash description)', available_clustering_units, index=available_clustering_units.index(TTT_hash))
-            # SCATTER SIZE
-            st.session_state['TTT_scattersize'] = st.sidebar.number_input('Scatter size', 0, 40, TTT_scattersize)
-            # LINE WIDTH
-            st.session_state['TTT_linewidth'] = st.sidebar.number_input('Line width', 0, 40, TTT_linewidth)
-            # JITTER
-            st.session_state['TTT_jitter'] = st.sidebar.number_input('Jitter', 0.0, 1.0, 0.3)
+def metadata_comparison():
+    fontsize = st.session_state['TTT_fontsize']
+    template = st.session_state['TTT_template']
+    colorsequence = st.session_state['TTT_colorsequence']
+    scattersize = st.session_state['TTT_scattersize']
+    name = st.session_state['table_display_name'].stem
+    df_metadata_table = st.session_state['df_metadata_table'].copy()
+    x_col = st.session_state['metacomp_x']
+    y_col = st.session_state['metacomp_y']
+    z_col = st.session_state['metacomp_z']
+    display_mode = st.session_state['metacomp_mode']
 
-            TTT_config = {
-                "displaylogo": False,  # remove plotly logo
-                "toImageButtonOptions": {
-                    "format": "svg",  # png, svg, jpeg, webp
-                    "filename": "TTT_plot",
-                    "height": st.session_state['TTT_height'],
-                    "width": st.session_state['TTT_width']
-                },
-                "modeBarButtonsToRemove": [
-                    "lasso2d",
-                    "select2d"
-                ]}
-            st.session_state['TTT_config'] = TTT_config
+    # Samples with values in all selected columns
+    columns = [i for i in [x_col, y_col, z_col] if i != 'None']
+    df = df_metadata_table[list(dict.fromkeys(['Samples'] + columns))].copy()
+    df = df[(df[columns].astype(str) != '').all(axis=1) & df[columns].notna().all(axis=1)]
+    if len(df) < 3:
+        st.warning('Less than 3 samples have values in all selected columns!')
+        return
 
-            ################################################################################################################
-            st.sidebar.write(""" ### Colors """)
-            # COLOR 1
-            st.session_state['TTT_color1'] = st.sidebar.selectbox('Color #1', plotly_colors, index=plotly_colors.index(TTT_color1))
-            # COLOR 2
-            st.session_state['TTT_color2'] = st.sidebar.selectbox('Color #2', plotly_colors, index=plotly_colors.index(TTT_color2))
-            # COLOR 3
-            st.session_state['TTT_color3'] = st.sidebar.selectbox('Color #3', plotly_colors, index=plotly_colors.index(TTT_color3))
+    # Spearman correlation for each pair of numeric columns
+    correlations = []
+    for a, b in [(x_col, y_col), (x_col, z_col), (y_col, z_col)]:
+        if 'None' in [a, b]:
+            continue
+        values_a, values_b = metadata_values(df, a), metadata_values(df, b)
+        if pd.api.types.is_numeric_dtype(values_a) and pd.api.types.is_numeric_dtype(values_b):
+            rho, p = stats.spearmanr(values_a, values_b)
+            if not np.isnan(rho):
+                rho, p = convert_r_p(rho, p)
+                correlations.append([a, b, rho, p])
 
-            # COLORSEQUENCE
-            st.session_state['TTT_colorsequence'] = st.sidebar.selectbox('Color sequence', list(available_colorsequences.keys()), index=list(available_colorsequences.keys()).index(TTT_colorsequence))
+    fig = go.Figure()
+    color = get_colors_from_sequence(colorsequence, 1)[0]
+    hover = df['Samples'].values.tolist()
+    if z_col != 'None':
+        # 3D scatter
+        fig.add_trace(go.Scatter3d(x=metadata_values(df, x_col), y=metadata_values(df, y_col), z=metadata_values(df, z_col), mode='markers',
+                                   text=hover, marker=dict(size=scattersize * 0.5, color=color, line=dict(color='black', width=1))))
+        fig.update_layout(scene=dict(xaxis_title=x_col, yaxis_title=y_col, zaxis_title=z_col), height=max(700, st.session_state['TTT_height']),
+                          margin=dict(l=0, r=0, b=0))
+        y_axis = 'keep'
+    else:
+        x_values = metadata_values(df, x_col)
+        y_values = metadata_values(df, y_col)
+        if display_mode in ['Box', 'Violin', 'Bar']:
+            # groups, sorted (numbers numerically, e.g. years)
+            group_order = [str(i) for i in sorted(x_values.unique())]
+            x_values = x_values.astype(str)
+            fig.update_xaxes(categoryorder='array', categoryarray=group_order)
+        if display_mode == 'Box':
+            fig.add_trace(go.Box(x=x_values, y=y_values, boxpoints='all', text=hover, marker_color=color))
+        elif display_mode == 'Violin':
+            fig.add_trace(go.Violin(x=x_values, y=y_values, points='all', box_visible=True, text=hover, marker_color=color))
+        elif display_mode == 'Bar':
+            # mean (± standard deviation) per group
+            groups = pd.DataFrame({'x': x_values.values, 'y': pd.to_numeric(y_values, errors='coerce').values}).groupby('x', sort=False)['y']
+            fig.add_trace(go.Bar(x=groups.mean().index, y=groups.mean().values, error_y=dict(type='data', array=groups.std().fillna(0).values), marker_color=color))
+        else:
+            fig.add_trace(go.Scatter(x=x_values, y=y_values, mode='markers', text=hover,
+                                     marker=dict(size=scattersize, color=color, line=dict(color='black', width=1))))
+        fig.update_xaxes(title_text=x_col, dtick='linear' if display_mode != 'Scatter' else None)
+        fig.update_yaxes(title_text=y_col)
+        y_axis = 'zero'
 
-            # COLORSCALE
-            st.session_state['TTT_colorscale'] = st.sidebar.selectbox('Color scale', available_colorscales, index=available_colorscales.index(TTT_colorscale))
+    title = f'{y_col} vs. {x_col}' if z_col == 'None' else f'{x_col} vs. {y_col} vs. {z_col}'
+    fig.update_layout(template=template, font_size=fontsize, showlegend=False, title=title)
+    TTT_plotly_style(fig, y_axis=y_axis)
+    st.plotly_chart(fig, config=st.session_state['TTT_config'])
 
-            settings_keys = [
-                'TTT_input_path_to_projects',
-                'TTT_tableformat',
-                'TTT_height',
-                'TTT_width',
-                'TTT_showlegend',
-                'TTT_template',
-                'TTT_fontsize',
-                'TTT_hash',
-                'TTT_scattersize',
-                'TTT_linewidth',
-                'TTT_jitter',
-                'TTT_color1',
-                'TTT_color2',
-                'TTT_color3',
-                'TTT_colorsequence',
-                'TTT_colorscale'
-            ]
+    # Correlations
+    if correlations != []:
+        st.write('Spearman correlation:')
+        st.dataframe(pd.DataFrame(correlations, columns=['Column 1', 'Column 2', 'rho', 'p']).astype(str), hide_index=True)
 
-            settings_df = pd.DataFrame({
-                "Variable": settings_keys,
-                "Value": [st.session_state[key] for key in settings_keys]
-            })
-
-            if st.button("💾 Save Settings", width='stretch'):
-                settings_df.to_excel(user_preferences_xlsx, index=False)
-                st.success('Settings were saved!')
+    # Export
+    suffix = f'{name}_metadata_' + '_'.join([re.sub(r'[^A-Za-z0-9]+', '-', i) for i in columns])[:120]
+    export_plot('Metadata_comparison', suffix, fig, 'plotly')
 
 ########################################################################################################################
-if 'df_taxon_table' not in st.session_state or 'table_display_name' not in st.session_state:
-    expanded=True
-else:
-    expanded=False
-
-st.divider()
-st.markdown("## 🐙 TTTutorial")
-if st.toggle('Show More', key='TTTutorial'):
-    TTTutorial()
-
-if path_to_projects.exists():
-
-    st.divider()
-    st.markdown("## 🧬 Create Taxon Table")
-    if st.toggle('Show More', key='Create Taxon Table'):
-        st.success(
-            "This section allows you to generate a **Taxon Table** by combining read and taxonomy data from your project imports. "
-            "Select the appropriate read and taxonomy tables, choose import formats, and provide a name for the new Taxon Table. "
-            "The resulting table will be ready for downstream analyses such as diversity calculations, plotting, and ecological assessments."
-        )
-
-        # Collect import files
-        import_folder = active_project_path / 'Import'
-        import_folder_files = sorted([p for p in import_folder.glob('*') if p.suffix in ('.xlsx', '.snappy') and not p.name.startswith(('~$', '.'))])
-        import_folder_files = {i.name:i for i in import_folder_files}
-        st.session_state['import_folder_files'] = import_folder_files
-
-        a1, a2 = st.columns(2)
-        with a1:
-            selected_read_table = st.selectbox(label='Select Read Table:', options=import_folder_files.keys(), key='selected_read_table')
-            st.selectbox(label='Choose Import Format:', options=['APSCALE'], key='read_table_import_format')
-        with a2:
-            selected_taxonomy_table = st.selectbox(label='Select Taxonomy Table:', options=import_folder_files.keys(), key='selected_taxonomy_table')
-            st.selectbox(label='Choose Import Format:', options=['APSCALE', 'BOLDigger'], key='taxonomy_table_import_format')
-
-        a1, a2 = st.columns(2)
-        with a1:
-            taxon_table_creation_name = st.text_input(label='Enter Name of Taxon Table:', value=st.session_state['active_project_path'].stem, key='taxon_table_creation_name')
-        with a2:
-            st.selectbox(label='Select Export Format:', options=['.xlsx', '.h5'], key='taxon_table_export_format', help=format_help_text)
-
-        if selected_read_table and selected_taxonomy_table:
-            if st.button('Create Taxon Table'):
-                if taxon_table_creation_name != '':
-                    create_taxon_table()
-                else:
-                    st.warning('Please enter a name first!')
-
-########################################################################################################################
-
+# general useful variables (for all pages)
 if 'df_taxon_table' in st.session_state and 'table_display_name' in st.session_state:
-
-    # general useful variables
     available_metadata = st.session_state['df_metadata_table'].columns.tolist()[1:]
     st.session_state['taxa_cols2'] = st.session_state['taxa_cols'] + ['Hash']
+else:
+    available_metadata = []
 
-    ########################################################################################################################
-    # Table Editor
+########################################################################################################################
+# PAGES
+########################################################################################################################
+
+########################################################################################################################
+# Home
+def page_home():
+    st.title('🐙 TaxonTableTools2')
+    st.markdown('Explore, process and visualise your DNA metabarcoding data. Use the **pages in the sidebar** to navigate between the tools.')
+
+    if 'df_taxon_table' in st.session_state and 'table_display_name' in st.session_state:
+        df_taxon_table = st.session_state['df_taxon_table']
+        df_samples = st.session_state['df_samples']
+        st.write(f"### Active table: {st.session_state['table_display_name'].name}")
+        col1, col2, col3, col4 = st.columns(4)
+        col1.metric('Samples', f'{len(df_samples):,}')
+        col2.metric(TTT_hash, f'{len(df_taxon_table):,}')
+        col3.metric('Species', f"{df_taxon_table.loc[df_taxon_table['Species'] != '', 'Species'].nunique():,}")
+        col4.metric('Reads', f'{int(df_taxon_table[df_samples].sum().sum()):,}')
+    else:
+        st.info('👈 Start by selecting your working directory and project in the sidebar, then load a Taxon Table.')
+
     st.divider()
-    st.markdown("## 📄 Taxon Table Editor")
-    if st.toggle('Show More', key='Taxon Table Editor'):
+    st.markdown("## 📖 TTTutorial")
+    TTTutorial()
 
-        if 'df_taxon_table_editor' not in st.session_state: st.session_state['df_taxon_table_editor'] = st.session_state['df_taxon_table'].copy()
-        if 'df_metadata_table_editor' not in st.session_state: st.session_state['df_metadata_table_editor'] = st.session_state['df_metadata_table'].copy()
+########################################################################################################################
+# Create Taxon Table
+def page_create_taxon_table():
+    st.title('🧬 Create Taxon Table')
+    st.markdown(
+        "Generate a **Taxon Table** by combining the read and taxonomy tables from the `Import` folder of your project. "
+        "The new table is saved in the `TaXon_tables` folder and can then be loaded in the sidebar."
+    )
 
-        st.success("This section allows you to manually adjust and update your Taxon Table and Metadata Table.")
+    if 'active_project_path' not in st.session_state or not st.session_state['active_project_path'].exists():
+        st.warning('Please select a working directory and a project in the sidebar first.')
+        return
 
+    # Collect import files
+    import_folder = st.session_state['active_project_path'] / 'Import'
+    os.makedirs(import_folder, exist_ok=True)
+    import_folder_files = sorted([p for p in import_folder.glob('*') if p.suffix in ('.xlsx', '.snappy') and not p.name.startswith(('~$', '.'))])
+    import_folder_files = {i.name:i for i in import_folder_files}
+    st.session_state['import_folder_files'] = import_folder_files
+
+    if import_folder_files == {}:
+        st.info(f'No files found. Please copy your Read Table and Taxonomy Table (.xlsx or .parquet.snappy) into: "{import_folder}"')
+        if st.button('📂 Open Import folder'):
+            open_folder(import_folder)
+        return
+
+    a1, a2 = st.columns(2)
+    with a1:
+        st.write('#### 1) Read Table')
+        selected_read_table = st.selectbox(label='Select Read Table:', options=import_folder_files.keys(), key='selected_read_table')
+        st.selectbox(label='Choose Import Format:', options=['APSCALE'], key='read_table_import_format')
+    with a2:
+        st.write('#### 2) Taxonomy Table')
+        selected_taxonomy_table = st.selectbox(label='Select Taxonomy Table:', options=import_folder_files.keys(), key='selected_taxonomy_table')
+        st.selectbox(label='Choose Import Format:', options=['APSCALE', 'BOLDigger'], key='taxonomy_table_import_format')
+
+    st.write('#### 3) Output')
+    a1, a2 = st.columns(2)
+    with a1:
+        taxon_table_creation_name = st.text_input(label='Enter Name of Taxon Table:', value=st.session_state['active_project_path'].stem, key='taxon_table_creation_name')
+    with a2:
+        st.selectbox(label='Select Export Format:', options=['.xlsx', '.h5'], key='taxon_table_export_format', help=format_help_text)
+
+    if selected_read_table and selected_taxonomy_table:
+        if st.button('🧬 Create Taxon Table', type='primary', width='stretch'):
+            if taxon_table_creation_name != '':
+                create_taxon_table()
+            else:
+                st.warning('Please enter a name first!')
+
+########################################################################################################################
+# Settings
+def page_settings():
+    st.title('⚙️ Settings')
+    st.markdown('These settings are used for all plots and exported tables. Click **"💾 Save Settings"** to keep them for the next session.')
+
+    # Settings on the left, example plot on the right (updates directly when a setting is changed)
+    left, right = st.columns([3, 2], gap='large')
+
+    with left:
+        st.write(""" ### Taxon Tables """)
+        col1, col2 = st.columns(2)
+        with col1:
+            st.session_state['TTT_tableformat'] = st.selectbox(label="Export format of new Taxon Tables:", options=[".xlsx", ".h5"], index=[".xlsx", ".h5"].index(st.session_state['TTT_tableformat']), key="w_TTT_tableformat", help=format_help_text)
+        with col2:
+            st.session_state['TTT_hash'] = st.selectbox('Clustering unit (hash description):', available_clustering_units, index=available_clustering_units.index(st.session_state['TTT_hash']), key='w_TTT_hash')
+
+        st.write(""" ### Plot Layout """)
         col1, col2, col3 = st.columns(3)
         with col1:
-            editor_table = st.selectbox("Select Table For Editing:", ["Taxon Table", "Metadata Table"], key="editor_table")
+            st.session_state['TTT_height'] = st.number_input('Height', 400, 4000, int(st.session_state['TTT_height']), key='w_TTT_height')
+            st.session_state['TTT_width'] = st.number_input('Width', 400, 4000, int(st.session_state['TTT_width']), key='w_TTT_width')
+            st.session_state['TTT_template'] = st.selectbox('Layout', available_templates_list, index=available_templates_list.index(st.session_state['TTT_template']), key='w_TTT_template')
         with col2:
-            editor_add_columns = st.text_input("Add New Trait or Metadata Column:", value="New Metadata")
+            st.session_state['TTT_fontsize'] = st.slider('Font size', 6, 30, int(st.session_state['TTT_fontsize']), key='w_TTT_fontsize')
+            st.session_state['TTT_showlegend'] = st.selectbox('Show legend', [True, False], index=[True, False].index(st.session_state['TTT_showlegend']), key='w_TTT_showlegend')
+            st.session_state['TTT_jitter'] = st.number_input('Jitter', 0.0, 1.0, float(st.session_state['TTT_jitter']), key='w_TTT_jitter')
         with col3:
-            st.write("")
-            st.write("")
-            if st.button(f'Add Column: "{editor_add_columns}"', use_container_width=True):
-                if editor_table == "Taxon Table":
-                    if editor_add_columns not in st.session_state['df_taxon_table_editor'].columns:
-                        cols = st.session_state['df_taxon_table_editor'].columns
-                        seq_loc = cols.get_loc("Seq")
-                        st.session_state['df_taxon_table_editor'].insert(loc=seq_loc, column=editor_add_columns, value="")
-                else:
-                    if editor_add_columns not in st.session_state['df_metadata_table_editor'].columns:
-                        st.session_state['df_metadata_table_editor'].insert(loc=1, column=editor_add_columns, value="")
+            st.session_state['TTT_scattersize'] = st.number_input('Scatter size', 0, 40, int(st.session_state['TTT_scattersize']), key='w_TTT_scattersize')
+            st.session_state['TTT_linewidth'] = st.number_input('Line width', 0, 40, int(st.session_state['TTT_linewidth']), key='w_TTT_linewidth')
 
-        # ---------------------------
-        # Show editor WITHOUT updating session_state yet
-        # ---------------------------
-        if editor_table == "Taxon Table":
-            edited_df = st.data_editor(st.session_state['df_taxon_table_editor'], height=800, key="taxon_editor")
-        else:
-            edited_df = st.data_editor(st.session_state['df_metadata_table_editor'], height=800, key="meta_editor")
+        st.write(""" ### Grid """)
+        col1, col2, col3 = st.columns(3)
+        with col1:
+            st.session_state['TTT_xgrid'] = st.checkbox('Show x-axis grid', value=st.session_state['TTT_xgrid'], key='w_TTT_xgrid')
+        with col2:
+            st.session_state['TTT_ygrid'] = st.checkbox('Show y-axis grid', value=st.session_state['TTT_ygrid'], key='w_TTT_ygrid')
 
-        # ---------------------------
-        # Apply edits only when user clicks 'Submit'
-        # ---------------------------
-        if st.button("💾 Apply Changes To File", width='stretch'):
-            edited_df = edited_df.fillna('')
+        st.write(""" ### Colors """)
+        col1, col2, col3 = st.columns(3)
+        with col1:
+            st.session_state['TTT_color1'] = st.selectbox('Color #1', plotly_colors, index=plotly_colors.index(st.session_state['TTT_color1']), key='w_TTT_color1')
+            st.session_state['TTT_colorsequence'] = st.selectbox('Color sequence', list(available_colorsequences.keys()), index=list(available_colorsequences.keys()).index(st.session_state['TTT_colorsequence']), key='w_TTT_colorsequence')
+        with col2:
+            st.session_state['TTT_color2'] = st.selectbox('Color #2', plotly_colors, index=plotly_colors.index(st.session_state['TTT_color2']), key='w_TTT_color2')
+            st.session_state['TTT_colorscale'] = st.selectbox('Color scale', available_colorscales, index=available_colorscales.index(st.session_state['TTT_colorscale']), key='w_TTT_colorscale')
+        with col3:
+            st.session_state['TTT_color3'] = st.selectbox('Color #3', plotly_colors, index=plotly_colors.index(st.session_state['TTT_color3']), key='w_TTT_color3')
+
+        # Small preview of the selected colors
+        preview_colors = [st.session_state['TTT_color1'], st.session_state['TTT_color2'], st.session_state['TTT_color3']]
+        preview_colors += get_colors_from_sequence(st.session_state['TTT_colorsequence'], 8)
+        preview_colors += get_colors_from_scale(st.session_state['TTT_colorscale'], 8)
+        preview_html = ''.join([f'<span style="display:inline-block;width:28px;height:28px;margin-right:4px;border-radius:4px;background:{c}"></span>' for c in preview_colors])
+        st.markdown(f'Preview (colors #1-3 | color sequence | color scale):<br>{preview_html}', unsafe_allow_html=True)
+
+    with right:
+        # Example plot with the selected settings
+        st.write(""" ### Example Plot """)
+        example_taxa = ['<i>Salmo trutta</i>', '<i>Cottus gobio</i>', '<i>Barbatula barbatula</i>', '<i>Esox lucius</i>']
+        example_colors = get_colors_from_sequence(st.session_state['TTT_colorsequence'], 2)
+        fig = go.Figure()
+        fig.add_trace(go.Bar(x=example_taxa, y=[42, 27, 18, 9], name='Site A', marker_color=example_colors[0]))
+        fig.add_trace(go.Bar(x=example_taxa, y=[35, 31, 12, 15], name='Site B', marker_color=example_colors[1]))
+        fig.add_trace(go.Scatter(x=example_taxa, y=[38.5, 29, 15, 12], name='Mean', mode='lines+markers',
+                                 line=dict(color=st.session_state['TTT_color1'], width=st.session_state['TTT_linewidth']),
+                                 marker=dict(size=st.session_state['TTT_scattersize'], color=st.session_state['TTT_color2'])))
+        fig.update_yaxes(title='Reads (%)', title_font=dict(size=st.session_state['TTT_fontsize']), tickfont=dict(size=st.session_state['TTT_fontsize']))
+        fig.update_xaxes(title_font=dict(size=st.session_state['TTT_fontsize']), tickfont=dict(size=st.session_state['TTT_fontsize']))
+        fig.update_layout(template=st.session_state['TTT_template'], font_size=st.session_state['TTT_fontsize'], showlegend=st.session_state['TTT_showlegend'],
+                          title='Example plot', height=450)
+        TTT_plotly_style(fig)
+        st.plotly_chart(fig, config=st.session_state['TTT_config'])
+        st.caption('Height and width are only used for the exported plots (pdf/html).')
+
+    st.divider()
+    settings_keys = list(default_settings.keys())
+    settings_df = pd.DataFrame({
+        "Variable": settings_keys,
+        "Value": [str(st.session_state[key]) for key in settings_keys]
+    })
+
+    if st.button("💾 Save Settings", type='primary', width='stretch'):
+        settings_df.to_excel(user_preferences_xlsx, index=False)
+        st.success('Settings were saved!')
+
+########################################################################################################################
+# Taxon Table Editor
+def page_table_editor():
+    st.title('📄 Taxon Table Editor')
+    st.markdown("Manually adjust your Taxon Table and Metadata Table (e.g. add metadata such as GPS coordinates or sampling dates).")
+    if not table_loaded():
+        return
+
+    if 'df_taxon_table_editor' not in st.session_state: st.session_state['df_taxon_table_editor'] = st.session_state['df_taxon_table'].copy()
+    if 'df_metadata_table_editor' not in st.session_state: st.session_state['df_metadata_table_editor'] = st.session_state['df_metadata_table'].copy()
+
+    col1, col2, col3 = st.columns(3)
+    with col1:
+        editor_table = st.selectbox("Select Table For Editing:", ["Metadata Table", "Taxon Table"], key="editor_table")
+    with col2:
+        editor_add_columns = st.text_input("Add New Trait or Metadata Column:", value="New Metadata")
+    with col3:
+        st.write("")
+        st.write("")
+        if st.button(f'➕ Add Column: "{editor_add_columns}"', width='stretch'):
             if editor_table == "Taxon Table":
-                st.session_state['df_taxon_table'] = edited_df.copy()
-                export_taxon_table(st.session_state['table_display_name'], edited_df, st.session_state['df_metadata_table'], '', st.session_state['TTT_tableformat'])
-                st.success("Taxon Table updated!")
+                if editor_add_columns not in st.session_state['df_taxon_table_editor'].columns:
+                    cols = st.session_state['df_taxon_table_editor'].columns
+                    seq_loc = cols.get_loc("Seq")
+                    st.session_state['df_taxon_table_editor'].insert(loc=seq_loc, column=editor_add_columns, value="")
             else:
-                st.session_state['df_metadata_table'] = edited_df.copy()
-                export_taxon_table(st.session_state['table_display_name'], st.session_state['df_taxon_table'], edited_df, '', st.session_state['TTT_tableformat'])
-                st.success("Metadata Table updated!")
+                if editor_add_columns not in st.session_state['df_metadata_table_editor'].columns:
+                    st.session_state['df_metadata_table_editor'].insert(loc=1, column=editor_add_columns, value="")
 
-    ########################################################################################################################
-    st.divider()
-    st.markdown("## 🖥️ Basic Stats")
-    if st.toggle('Show More', key='Basic Stats'):
-        st.success(
-            "This section provides an overview of key statistics describing your dataset. "
-            "It summarizes sequencing depth, OTU richness, taxonomic resolution, and the most abundant taxa across samples. "
-            "These metrics help assess data quality and give a first impression of biodiversity patterns in your dataset.")
+    # ---------------------------
+    # Show editor WITHOUT updating session_state yet
+    # ---------------------------
+    if editor_table == "Taxon Table":
+        edited_df = st.data_editor(st.session_state['df_taxon_table_editor'], height=600, key="taxon_editor")
+    else:
+        edited_df = st.data_editor(st.session_state['df_metadata_table_editor'], height=600, key="meta_editor", hide_index=True)
 
-        col1, col2 = st.columns(2)
-        with col1:
-            basic_stats_reads()
-        with col2:
-            basic_stats_OTUs()
-        col1, col2 = st.columns(2)
-        with col1:
-            tax_res_plot()
-        with col2:
-            top_n_taxa_plot()
-        try:
-            st.write('Table 1: Dataset statistics')
-            collect_sample_stats()
-        except:
-            st.warning('Unable to calculate dataset statistics!')
+    # ---------------------------
+    # Apply edits only when user clicks 'Submit'
+    # ---------------------------
+    st.caption('Changes are only saved when you click "💾 Apply Changes To File". The active table file will be overwritten.')
+    if st.button("💾 Apply Changes To File", type='primary', width='stretch'):
+        edited_df = edited_df.fillna('')
+        if editor_table == "Taxon Table":
+            st.session_state['df_taxon_table'] = edited_df.copy()
+            st.session_state['df_taxon_table_editor'] = edited_df.copy()
+            export_taxon_table(st.session_state['table_display_name'], edited_df, st.session_state['df_metadata_table'], '', st.session_state['TTT_tableformat'])
+            species_loc = edited_df.columns.tolist().index('Species')
+            st.session_state['df_traits_table'] = edited_df.columns.tolist()[species_loc+1:edited_df.columns.tolist().index('Seq')]
+            st.success("Taxon Table updated!")
+        else:
+            st.session_state['df_metadata_table'] = edited_df.copy()
+            st.session_state['df_metadata_table_editor'] = edited_df.copy()
+            st.session_state['df_samples'] = edited_df['Samples'].values.tolist()
+            export_taxon_table(st.session_state['table_display_name'], st.session_state['df_taxon_table'], edited_df, '', st.session_state['TTT_tableformat'])
+            st.success("Metadata Table updated!")
 
-    ########################################################################################################################
-    st.divider()
-    st.markdown("## 🛠️ Table Processing")
-    if st.toggle('Show More', key='Table Processing'):
-        st.success(
-            "This section allows you to process your taxon table before downstream analyses. "
-            "You can merge replicates, subtract negative controls, filter by reads, samples, taxa, or traits, "
-            "and apply normalization to make your data comparable across samples. ")
+########################################################################################################################
+# Basic Stats
+def page_basic_stats():
+    st.title('🖥️ Basic Stats')
+    st.markdown(
+        "An overview of key statistics of your dataset: sequencing depth, "
+        f"{TTT_hash} richness, taxonomic resolution, and the most frequently detected species.")
+    if not table_loaded():
+        return
 
+    col1, col2 = st.columns(2)
+    with col1:
+        basic_stats_reads()
+    with col2:
+        basic_stats_OTUs()
+    col1, col2 = st.columns(2)
+    with col1:
+        tax_res_plot()
+    with col2:
+        top_n_taxa_plot()
+    try:
+        st.write('Table 1: Dataset statistics')
+        collect_sample_stats()
+    except Exception:
+        st.warning('Unable to calculate dataset statistics!')
+
+########################################################################################################################
+# Table Processing
+def page_table_processing():
+    st.title('🛠️ Table Processing')
+    st.markdown(
+        "Process your Taxon Table before downstream analyses. "
+        "**Each step creates a new Taxon Table** (with a suffix) in the `TaXon_tables` folder – the active table stays unchanged.")
+    if not table_loaded():
+        return
+
+    tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8 = st.tabs(['Replicate Merging', 'Negative Controls', 'Read Filter', 'Normalisation',
+                                                              'Taxonomic Filter', 'Sample Filter', 'Low Coverage Samples', 'Trait Filter'])
+
+    with tab1:
         st.write('### Replicate Merging')
-         # --- Overview Metrics ---
+        st.caption('Merge PCR/extraction replicates (e.g. "Sample1_A" and "Sample1_B" → "Sample1"). The suffix is the text after the last "_".')
         col1, col2, col3, = st.columns(3)
+        df_samples = st.session_state['df_samples']
+        hash_label = st.session_state['TTT_hash']
         with col1:
             suffix_detection = st.selectbox(label='Replicate Suffixes', options=['Auto-detect', 'Custom'], key='suffix_detection')
             if suffix_detection == 'Auto-detect':
-                # --- Derive sample structure ---
-                df_samples = st.session_state['df_samples']
-                hash_label = st.session_state['TTT_hash']
                 suffixes = sorted({i.split('_')[-1] for i in df_samples})
-                unique_samples = sorted({'_'.join(i.split('_')[:-1]) for i in df_samples})
-                st.session_state['suffixes'] = suffixes
-                st.session_state['unique_samples'] = unique_samples
-                expected_samples = [f"{s}_{suf}" for suf in suffixes for s in unique_samples]
-                missing_samples = [sample for sample in expected_samples if sample not in df_samples]
-                n_suffixes = len(suffixes)
-                cutoff_options = list(range(1, n_suffixes + 1))[::-1]
-                # --- Compact UI ---
-                st.write(
-                    f"""
-                    **Detected suffixes:** {', '.join(suffixes)}  
-                    **Unique samples:** {len(unique_samples)}  
-                    **Expected replicates:** {len(expected_samples)}  
-                    **Present replicates:** {len(df_samples)}  
-                    **Missing samples:** {len(missing_samples)}  
-                    """)
             else:
-                # --- Derive sample structure ---
-                df_samples = st.session_state['df_samples']
-                hash_label = st.session_state['TTT_hash']
-                suffixes_input = st.text_input(label='Enter suffixes:', value='A,B', key='suffixes_input')
-                suffixes = suffixes_input.split(',')
-                st.session_state['suffixes'] = suffixes
-                unique_samples = sorted({'_'.join(i.split('_')[:-1]) for i in df_samples})
-                st.session_state['unique_samples'] = unique_samples
-                expected_samples = [f"{s}_{suf}" for suf in suffixes for s in unique_samples]
-                missing_samples = [sample for sample in expected_samples if sample not in df_samples]
-                n_suffixes = len(suffixes)
-                cutoff_options = list(range(1, n_suffixes + 1))[::-1]
-                # --- Compact UI ---
-                st.write(
-                    f"""
-                    **Detected suffixes:** {', '.join(suffixes)}  
-                    **Unique samples:** {len(unique_samples)}  
-                    **Expected replicates:** {len(expected_samples)}  
-                    **Present replicates:** {len(df_samples)}  
-                    **Missing samples:** {len(missing_samples)}  
-                    """)
-        with col2:
-            pass
+                suffixes_input = st.text_input(label='Enter suffixes (comma separated):', value='A,B', key='suffixes_input')
+                suffixes = [i.strip() for i in suffixes_input.split(',') if i.strip() != '']
+            # --- Derive sample structure ---
+            unique_samples = sorted({'_'.join(i.split('_')[:-1]) for i in df_samples})
+            st.session_state['suffixes'] = suffixes
+            st.session_state['unique_samples'] = unique_samples
+            expected_samples = [f"{s}_{suf}" for suf in suffixes for s in unique_samples]
+            missing_samples = [sample for sample in expected_samples if sample not in df_samples]
+            n_suffixes = len(suffixes)
+            cutoff_options = list(range(1, n_suffixes + 1))[::-1]
         with col2:
             cutoff_value = st.selectbox(label=f"{hash_label} must be present in at least:",options=cutoff_options, format_func=lambda x: f"{x} replicate(s)", key='cutoff_value')
             if cutoff_value == 1:
                 st.info(f"All {hash_label} will be kept after replicate merging.")
             else:
-                st.warning(
-                    f"Only {hash_label} present in "f"{cutoff_value}/{n_suffixes} replicates "f"will be kept after replicate merging.")
+                st.warning(f"Only {hash_label} present in {cutoff_value}/{n_suffixes} replicates will be kept after replicate merging.")
         with col3:
             missing_replicates_handling = st.selectbox(label=f"Handle samples which miss replicates:",options=['Keep', 'Remove'], key='missing_replicates_handling')
+        # --- Overview ---
+        st.markdown(
+            f"- **Detected suffixes:** {', '.join(suffixes)}\n"
+            f"- **Unique samples:** {len(unique_samples)}\n"
+            f"- **Expected replicates:** {len(expected_samples)}\n"
+            f"- **Present replicates:** {len(df_samples)}\n"
+            f"- **Missing replicates:** {len(missing_samples)}")
         # --- Action Button ---
-        if st.button("🔄 Merge Replicates", width='stretch'):
+        if st.button("🔄 Merge Replicates", type='primary', width='stretch'):
             replicate_merging()
-        st.divider()
 
-
+    with tab2:
         st.write('### Negative Control Subtraction')
-        # --- Initialize structure ---
+        st.caption('Remove contamination: the reads found in the negative controls are subtracted from all field samples. The negative controls are removed afterwards.')
         col1, col2 = st.columns([4, 6])
         with col1:
             NC_identifier = st.text_input(label='Negative Control identifier string:', value='NC_', key='NC_identifier')
@@ -4565,13 +6649,12 @@ if 'df_taxon_table' in st.session_state and 'table_display_name' in st.session_s
         st.session_state['df_NC_samples'] = df_NC_samples
         st.info(f'Found {len(df_NC_samples)} Negative Controls in {len(st.session_state["df_samples"])} samples!')
         # --- Action Button ---
-        if st.button("🔄 Subtract Negative Controls", width='stretch'):
+        if st.button("🔄 Subtract Negative Controls", type='primary', width='stretch'):
             NC_subtraction()
-        st.divider()
 
-
+    with tab3:
         st.write('### Read-based Filter')
-        # --- Derive structure ---
+        st.caption('Remove low-abundance detections, either per sample (set reads below the threshold to zero) or for the whole dataset (remove complete rows).')
         col1, col2, col3 = st.columns(3)
         with col1:
             read_filter = st.selectbox(label=f'Filter {st.session_state["TTT_hash"]} based on:', options=['Absolute Reads', 'Relative Reads'], key='read_filter')
@@ -4583,51 +6666,62 @@ if 'df_taxon_table' in st.session_state and 'table_display_name' in st.session_s
             if read_filter == 'Relative Reads':
                 read_filter_value = st.number_input(label='Relative Read Threshold (%):', value=1.00, key='read_filter_value', max_value=100.00)
         # --- Action Button ---
-        if st.button("🔄 Apply read-based filter", width='stretch'):
+        if st.button("🔄 Apply read-based filter", type='primary', width='stretch'):
             read_based_filter()
-        st.divider()
 
-
+    with tab4:
         st.write('### Read-based Normalisation')
-        # --- Derive structure ---
+        st.caption('Randomly sub-sample all samples to the same number of reads (rarefying), to make samples comparable.')
+        reads_per_sample = st.session_state['df_taxon_table'][st.session_state['df_samples']].sum()
         col1, col2, col3 = st.columns(3)
         with col1:
             normalisation_mode = st.selectbox(label='Choose Normalisation Mode:', options=['Custom Read Threshold', 'Auto-detect Minimum Threshold'], key='normalisation_mode')
         with col2:
             if normalisation_mode == 'Auto-detect Minimum Threshold':
-                st.session_state['sub_sample_size'] = st.session_state['df_taxon_table'][st.session_state['df_samples']].sum().min()
+                st.session_state['sub_sample_size'] = int(reads_per_sample.min())
             elif normalisation_mode == 'Custom Read Threshold':
                 st.session_state['sub_sample_size'] = st.number_input(label='Sub-sample Read Threshold:', value=250000, min_value=1)
         with col3:
-            mean_reads = round(st.session_state['df_taxon_table'][st.session_state['df_samples']].sum().mean(),2)
-            samples_below = [i for i in st.session_state['df_taxon_table'][st.session_state['df_samples']].sum().values.tolist() if i >= st.session_state['sub_sample_size']]
+            mean_reads = round(reads_per_sample.mean(), 2)
+            samples_within = (reads_per_sample >= st.session_state['sub_sample_size']).sum()
             st.info(f'Mean: {mean_reads:,} reads per sample.')
-            st.info(f"{len(samples_below)}/{len(st.session_state['df_samples'])} samples fall within the normalisation threshold.")
-        st.info(f"Normalsation value: {st.session_state['sub_sample_size']:,} reads.")
+        st.info(f"Normalisation value: {st.session_state['sub_sample_size']:,} reads. {samples_within}/{len(st.session_state['df_samples'])} samples have enough reads (samples with fewer reads are kept unchanged).")
         # --- Action Button ---
-        if st.button("🔄 Apply read-based normalisation", width='stretch'):
+        if st.button("🔄 Apply read-based normalisation", type='primary', width='stretch'):
             read_based_normalisation()
-        st.divider()
 
-
+    with tab5:
         st.write('### Taxonomic Filter')
+        st.caption('Keep or remove selected taxa (e.g. keep only Chordata). Optionally, remove hits below a similarity or above an e-value threshold.')
         col1, col2 = st.columns([2,6])
         with col1:
             taxon_select = st.selectbox(label='Select Taxonomic Level:', options=st.session_state['taxa_cols'], key='taxon_select')
             taxon_filter_action = st.selectbox(label='Select an Action:', options=['Keep', 'Remove'], key='taxon_filter_action')
+            # Similarity and e-value thresholds (empty = no threshold)
+            st.number_input(label='Minimum Similarity (%):', min_value=0.0, max_value=100.0, value=None, step=1.0, placeholder='no threshold', key='taxon_filter_similarity')
+            evalue_cols = [i for i in ['E-value', 'Evalue', 'evalue'] if i in st.session_state['df_taxon_table'].columns]
+            st.session_state['taxon_filter_evalue_col'] = evalue_cols[0] if evalue_cols != [] else None
+            st.number_input(label='Maximum E-value:', min_value=0.0, value=None, format='%.1e', placeholder='no threshold' if evalue_cols != [] else 'no e-value column', disabled=evalue_cols == [], key='taxon_filter_evalue',
+                            help='e.g. 1e-20. Hits with a higher e-value are removed.')
             taxon_filter_suffix = st.text_input(label='Enter Table Suffix:', value=f'{taxon_select.lower()}')
             st.session_state['taxon_filter_suffix'] = taxon_filter_suffix
         with col2:
-            available_taxa = sorted([i for i in st.session_state['df_taxon_table'][taxon_select].unique() if i != ''])
-            selected_taxa = st.multiselect(label='Select Taxa:', options=available_taxa, default=available_taxa, key='selected_taxa')
-        st.info(f"Selected {len(selected_taxa)} of {len(available_taxa)} taxa.")
+            available_taxa = sorted([i for i in st.session_state['df_taxon_table'][taxon_select].unique() if i != ''], key=str)
+            # one selection per taxonomic level (otherwise the selection of the previous level is kept and the list is empty)
+            selected_taxa = st.multiselect(label='Select Taxa:', options=available_taxa, default=available_taxa, key=f'selected_taxa_{taxon_select}')
+            st.session_state['selected_taxa'] = selected_taxa
+        st.info(f"Selected {len(selected_taxa)} of {len(available_taxa)} taxa. These will be **{'kept' if taxon_filter_action == 'Keep' else 'removed'}**.")
+        if st.session_state['taxon_filter_similarity'] is not None:
+            st.info(f"All {st.session_state['TTT_hash']} with a similarity below {st.session_state['taxon_filter_similarity']}% will be removed.")
+        if st.session_state['taxon_filter_evalue'] is not None and st.session_state['taxon_filter_evalue_col'] is not None:
+            st.info(f"All {st.session_state['TTT_hash']} with an e-value above {st.session_state['taxon_filter_evalue']:.1e} will be removed.")
         # --- Action Button ---
-        if st.button("🔄 Apply taxonomy filter", width='stretch'):
+        if st.button("🔄 Apply taxonomy filter", type='primary', width='stretch'):
             taxonomic_filter()
-        st.divider()
 
-
+    with tab6:
         st.write('### Sample Filter')
+        st.caption('Keep or remove selected samples (e.g. remove all positive controls).')
         col1, col2 = st.columns([2,6])
         with col1:
             sample_selector_str = st.text_input(label='Enter STRING to Filter Samples:', value='', key='sample_selector_str')
@@ -4638,101 +6732,148 @@ if 'df_taxon_table' in st.session_state and 'table_display_name' in st.session_s
             selected_samples = [i for i in available_samples if sample_selector_str in i]
             samples_to_filter = st.multiselect(label='Select Samples:', options=available_samples, default=selected_samples)
             st.session_state['samples_to_filter'] = samples_to_filter
-        st.info(f"Selected {len(selected_samples)} of {len(available_samples)} samples.")
+        st.info(f"Selected {len(samples_to_filter)} of {len(available_samples)} samples. These will be **{'kept' if sample_filter_action == 'Keep' else 'removed'}**.")
         # --- Action Button ---
-        if st.button("🔄 Apply sample filter", width='stretch'):
+        if st.button("🔄 Apply sample filter", type='primary', width='stretch'):
             sample_filter()
-        st.divider()
 
+    with tab7:
         st.write('### Remove Low Coverage Samples')
+        st.caption('Remove samples with too few reads (e.g. failed samples).')
         col1, col2 = st.columns([2,6])
         with col1:
             lc_threshold = st.number_input(label='Minimum Sequencing Depth per Sample:', value=0, min_value=0, key='lc_threshold')
         with col2:
             st.write('')
-            st.info(f'Samples with <= {lc_threshold} reads will be discarded from the Taxon Table.')
-        if st.button('🔄 Remove Low-coverage Samples', width='stretch'):
+            n_low = (st.session_state['df_taxon_table'][st.session_state['df_samples']].sum() <= lc_threshold).sum()
+            st.info(f'Samples with <= {lc_threshold} reads will be discarded from the Taxon Table ({n_low} samples).')
+        if st.button('🔄 Remove Low-coverage Samples', type='primary', width='stretch'):
             empty_sample_remove()
-        st.divider()
 
+    with tab8:
         st.write('### Trait Filter')
-        col1, col2 = st.columns([2,6])
-        with col1:
-            available_traits = sorted(st.session_state['df_traits_table'])
-            selected_trait = st.selectbox(label='Select Trait:', options=available_traits)
-            st.session_state['selected_trait'] = selected_trait
-            trait_filter_action = st.selectbox(label='Select an Action:', options=['Keep', 'Remove'], key='trait_filter_action')
-            trait_filter_suffix = st.text_input(label='Enter Table Suffix:', value=selected_trait)
-            st.session_state['trait_filter_suffix'] = trait_filter_suffix
-        with col2:
-            available_trait_values = sorted([str(i) for i in set(st.session_state['df_taxon_table'][selected_trait])])
-            series = pd.Series(available_trait_values)
-            numeric = pd.to_numeric(series, errors="coerce")
-            if numeric.notna().all():
-                # All values are numeric
-                available_trait_values = numeric.tolist()
-                trait_type = "numeric"
-            else:
-                # Not all numeric → convert everything to string
-                available_trait_values = series.astype(str).tolist()
-                trait_type = "string"
-            if trait_type == "numeric":
-                numeric_values = [float(i) for i in available_trait_values]
-                selected_trait_values = st.number_input(label='Select Threshold:', value=max(numeric_values), max_value=max(numeric_values), min_value=min(numeric_values))
-                st.session_state['selected_trait_values'] = selected_trait_values
-                st.session_state['trait_type'] = 'numeric'
-                if trait_filter_action == 'Keep':
-                    st.info(f"All {st.session_state['TTT_hash']} with '{selected_trait} >= {selected_trait_values}' will be kept!")
+        st.caption('Keep or remove rows based on a trait column (all columns between "Species" and "Seq", e.g. "Similarity").')
+        available_traits = sorted(st.session_state['df_traits_table'])
+        if available_traits == []:
+            st.info('Your Taxon Table has no trait columns.')
+        else:
+            col1, col2 = st.columns([2,6])
+            with col1:
+                selected_trait = st.selectbox(label='Select Trait:', options=available_traits)
+                st.session_state['selected_trait'] = selected_trait
+                trait_filter_action = st.selectbox(label='Select an Action:', options=['Keep', 'Remove'], key='trait_filter_action')
+                trait_filter_suffix = st.text_input(label='Enter Table Suffix:', value=selected_trait)
+                st.session_state['trait_filter_suffix'] = trait_filter_suffix
+            with col2:
+                available_trait_values = sorted([str(i) for i in set(st.session_state['df_taxon_table'][selected_trait])])
+                series = pd.Series(available_trait_values, dtype=str)
+                numeric = pd.to_numeric(series, errors="coerce")
+                if numeric.notna().all():
+                    # All values are numeric
+                    numeric_values = numeric.tolist()
+                    selected_trait_values = st.number_input(label='Select Threshold:', value=max(numeric_values), max_value=max(numeric_values), min_value=min(numeric_values))
+                    st.session_state['selected_trait_values'] = selected_trait_values
+                    st.session_state['trait_type'] = 'numeric'
+                    if trait_filter_action == 'Keep':
+                        st.info(f"All {st.session_state['TTT_hash']} with '{selected_trait} >= {selected_trait_values}' will be kept!")
+                    else:
+                        st.info(f"All {st.session_state['TTT_hash']} with '{selected_trait} < {selected_trait_values}' will be kept!")
                 else:
-                    st.info(f"All {st.session_state['TTT_hash']} with '{selected_trait} <= {selected_trait_values}' will be kept!")
-            else:
-                selected_trait_values = st.multiselect(label='Select Trait Values:', options=available_trait_values, default=available_trait_values)
-                st.session_state['trait_type'] = 'string'
-                st.info(f"Selected {len(selected_trait_values)} of {len(available_trait_values)} trait values.")
-        # --- Action Button ---
-        if st.button("🔄 Apply trait filter", width='stretch'):
-            trait_filter()
-        st.divider()
+                    # Not all numeric → convert everything to string
+                    available_trait_values = series.astype(str).tolist()
+                    selected_trait_values = st.multiselect(label='Select Trait Values:', options=available_trait_values, default=available_trait_values)
+                    st.session_state['selected_trait_values'] = selected_trait_values
+                    st.session_state['trait_type'] = 'string'
+                    st.info(f"Selected {len(selected_trait_values)} of {len(available_trait_values)} trait values.")
+            # --- Action Button ---
+            if st.button("🔄 Apply trait filter", type='primary', width='stretch'):
+                trait_filter()
 
-    ########################################################################################################################
-    st.divider()
-    st.markdown("## 🔁 Table Conversion")
-    if st.toggle('Show More', key='Table Conversion'):
-        st.success(
-            "This section provides tools to convert and enhance your taxon tables. "
-            "You can simplify redundant entries, combine multiple tables, import traits, sort or rename samples, "
-            "and export your data to FASTA format. Use the buttons below to apply each step interactively.")
+########################################################################################################################
+# Table Conversion
+def page_table_conversion():
+    st.title('🔁 Table Conversion')
+    st.markdown("Convert and enhance your Taxon Table: simplify, combine tables, sort or rename samples, export to FASTA, and check open reading frames. Traits are added on the page \"🏷️ Traits\".")
+    if not table_loaded():
+        return
 
+    tab1, tab2, tab4, tab5, tab6, tab7 = st.tabs(['Simplify', 'Combine Tables', 'Sort Samples', 'Rename Samples', 'Export FASTA', 'ORF Check'])
+
+    with tab1:
         st.write('### Simplify Taxon Table')
-        # --- Initialize structure ---
         st.info(
             f"{st.session_state['TTT_hash']} with identical taxonomic assignments "
             f"will be merged into a single entry. The representative "
             f"{st.session_state['TTT_hash']} will be selected based on the highest "
-            f"read abundance and sequence similarity."
+            f"read abundance."
         )
-        # --- Action Button ---
-        if st.button("🔄 Simplify Taxon Table", width='stretch'):
+        if st.button("🔄 Simplify Taxon Table", type='primary', width='stretch'):
             simplify_table()
-        st.divider()
 
+    with tab2:
         st.write('### Combine Taxon Tables')
-        # --- Initialize structure ---
+        st.caption(f'Add a second Taxon Table (e.g. from another sequencing run). Shared {TTT_hash} are merged, sample names must be different.')
         col1, col2 = st.columns([4, 6])
         with col1:
-            df2_taxon_table_file = st.file_uploader(label='Drag and drop your trait table here:', key='df2_taxon_table_file')
+            df2_taxon_table_file = st.file_uploader(label='Drag and drop the second Taxon Table (.xlsx) here:', key='df2_taxon_table_file')
         with col2:
             table_merge_suffix = st.text_input(label='Please Enter a Table Suffix:', value='combined', key='table_merge_suffix')
             if df2_taxon_table_file == None:
                 st.write('')
                 st.info('Please provide a Taxon Table to continue!')
-        # --- Action Button ---
-        if st.button("🔄 Merge Selected Taxon Tables", width='stretch'):
+        if st.button("🔄 Merge Selected Taxon Tables", type='primary', width='stretch'):
             merge_taxon_tables()
-        st.divider()
 
+    with tab4:
+        st.write('### Sort Samples')
+        st.info('Sort your Metadata Table as desired (e.g. in the "📄 Taxon Table Editor" or in Excel). The samples of the Taxon Table will then be sorted accordingly!')
+        if st.button("🔄 Sort Samples", type='primary', width='stretch'):
+            sort_samples()
+
+    with tab5:
+        st.write('### Rename Samples')
+        col1, col2 = st.columns([4, 6])
+        with col1:
+            sample_rename_metadata = st.selectbox(label='Select Metadata Category', options=available_metadata, key='sample_rename_metadata')
+        with col2:
+            st.write('')
+            st.info(f'Samples will be renamed according to metadata category "{sample_rename_metadata}". Old samples names are stored in the Metadata Table.')
+        if st.button("🔄 Rename Samples", type='primary', width='stretch'):
+            sample_rename()
+
+    with tab6:
+        st.write('### Export Table To Fasta')
+        st.info(f"{st.session_state['TTT_hash']} will be exported to .FASTA format (folder: FASTA).")
+        if st.button("🔄 Export Table To Fasta", type='primary', width='stretch'):
+            export_fasta()
+
+    with tab7:
+        st.write('### ORF Check')
+        st.caption('Checks each sequence for open reading frames (ORFs): a reading frame (0, 1, 2) without any stop codon. '
+                   'Useful for protein-coding markers (e.g. COI) to detect pseudogenes (NUMTs) or sequencing errors.')
+        col1, col2 = st.columns([4, 6])
+        with col1:
+            orf_codon_table = st.selectbox(label='Select Genetic Code:', options=list(genetic_codes.keys()), index=list(genetic_codes.keys()).index('Invertebrate Mitochondrial'), key='orf_codon_table')
+        with col2:
+            st.write('')
+            st.info('Two columns are added to the active table: "ORFs" (number of reading frames without stop codon, 0-3) and "ORF found" (Yes/No).')
+        if st.button("🔄 Check Open Reading Frames", type='primary', width='stretch'):
+            orf_check()
+
+########################################################################################################################
+# Traits
+def page_traits():
+    st.title('🏷️ Traits')
+    st.markdown("Add traits (additional information per taxon or ESV) to your Taxon Table, e.g. from your own trait tables, from GBIF, or predicted bacterial functions (PICRUSt2). "
+                "Traits are added as columns between the taxonomy and the sequences and can be used e.g. in the \"Trait Filter\".")
+    if not table_loaded():
+        return
+
+    tab1, tab2, tab3 = st.tabs(['Traits From File', 'GBIF Traits', 'PICRUSt2 (Bacteria)'])
+
+    with tab1:
         st.write('### Add Traits From File')
-        # --- Initialize structure ---
+        st.caption('Upload an Excel table: the first column must be a taxonomic level (e.g. "Species"), all other columns are added as traits.')
         col1, col2 = st.columns([4, 6])
         with col1:
             trait_import_table = st.file_uploader(label='Drag and drop your trait table here:', key='trait_import_table')
@@ -4750,147 +6891,146 @@ if 'df_taxon_table' in st.session_state and 'table_display_name' in st.session_s
                 st.info(f'Found Dataframe with {len(trait_import_df)} taxa and {len(trait_import_df.columns)-1} traits!')
                 st.session_state['trait_import_taxon'] = trait_import_df.columns.tolist()[0]
                 st.info(f'Selected taxon: {st.session_state["trait_import_taxon"]}')
-        # --- Action Button ---
-        if st.button("🔄 Add Traits From File", width='stretch'):
+        if st.button("🔄 Add Traits From File", type='primary', width='stretch'):
             if trait_import_table != None:
                 add_traits_from_file()
-        st.divider()
 
 
-        st.write('### Sort Samples')
-        # --- Initialize structure ---
-        st.info('Sort your Metadata Table as desired. The samples of the Taxon Table will then be sorted accordingly!')
-        # --- Action Button ---
-        if st.button("🔄 Sort Samples", width='stretch'):
-            sort_samples()
-        st.divider()
-
-
-        st.write('### Rename Samples')
-        # --- Initialize structure ---
-        col1, col2 = st.columns([4, 6])
+    with tab2:
+        st.write('### GBIF Traits')
+        st.caption('Downloads GBIF data for every species and adds it to the active table: accepted name (synonyms are resolved), GBIF species key and link, '
+                   'and optionally the habitat (freshwater, marine, terrestrial) and IUCN Red List category. Requires internet.')
+        col1, col2 = st.columns(2)
         with col1:
-            sample_rename_metadata = st.selectbox(label='Select Metadata Category', options=available_metadata, key='sample_rename_metadata')
+            st.checkbox(label='Habitat', value=True, key='gbif_traits_habitat')
         with col2:
-            st.write('')
-            st.info(f'Samples will be renamed according to metadata category "{sample_rename_metadata}". Old samples names are stored in the Metadata Table.')
-        # --- Action Button ---
-        if st.button("🔄 Rename Samples", width='stretch'):
-            sample_rename()
-        st.divider()
+            st.checkbox(label='IUCN Red List category', value=True, key='gbif_traits_iucn')
+        if st.button("🔄 Add GBIF Traits", type='primary', width='stretch'):
+            gbif_traits()
 
-
-        st.write('### Export Table To Fasta')
-        # --- Initialize structure ---
-        st.info(f"{st.session_state['TTT_hash']} will be exported to .FASTA format.")
-        # --- Action Button ---
-        if st.button("🔄 Export Table To Fasta", width='stretch'):
-            export_fasta()
-        st.divider()
-
-    ########################################################################################################################
-    st.divider()
-    st.markdown("## 📈 Metabarcoding Basics")
-    if st.toggle('Show More', key='Metabarcoding Basics'):
-        st.success(
-            "This section allows you to explore the distribution and diversity of reads across your samples. "
-            "You can generate read distribution diagrams, perform read-based rarefaction to assess sampling depth, "
-            "and check read-to-OTU/sequence autocorrelation per sample."
-        )
-
-        st.write(f'### Read/{st.session_state["TTT_hash"][:-1]} Distribution Plot')
-        # --- Initialize structure ---
+    with tab3:
+        st.write('### PICRUSt2: Predicted Functions of Bacteria')
+        st.caption('PICRUSt2 predicts the functions (genes, enzymes, pathways) of bacteria and archaea from their 16S rRNA sequences. '
+                   'Per ESV, the 16S copy number and the NSTI (distance to the closest reference genome) are added as traits; '
+                   'the predicted pathways, enzymes (EC) and KEGG orthologs (KO) per sample are saved as an Excel file in the folder "PICRUSt2". '
+                   'Only for 16S rRNA data!')
         col1, col2, col3 = st.columns(3)
         with col1:
-            readdist_taxon = st.selectbox(label='Select Taxonomic Level:', options=st.session_state['taxa_cols'], index=2, key='readdist_taxon')
+            picrust2_install = st.selectbox(label='PICRUSt2 Installation:', options=['Separate conda environment', 'TTT environment'], key='picrust2_install',
+                                            help='PICRUSt2 and the programs it needs (HMMER, EPA-ng, gappa, R + castor) installed in a separate conda environment (recommended), or in the TTT environment.')
+            if picrust2_install == 'Separate conda environment':
+                st.text_input(label='Name of the conda environment:', value='picrust2', key='picrust2_env')
+            else:
+                st.session_state['picrust2_env'] = ''
+        with col2:
+            st.number_input(label='Threads (CPU cores):', min_value=1, max_value=128, value=max(1, (os.cpu_count() or 2) - 1), key='picrust2_threads')
+        env_name = st.session_state['picrust2_env'].strip() if picrust2_install == 'Separate conda environment' else ''
+        status = check_picrust2(env_name)
+        installed = all(status.values())
+        with col3:
+            st.write('**Installation check:**')
+            st.caption(' | '.join([f'{k} {"✅" if v else "❌"}' for k, v in status.items()]))
+            if st.button('🔄 Check again', key='picrust2_check'):
+                check_picrust2.clear()
+                st.rerun()
+        if not installed and env_name == '' and int(pd.__version__.split('.')[0]) >= 3:
+            # PICRUSt2 (conda) needs pandas < 3, TTT uses pandas 3 -> cannot be installed in the TTT environment
+            st.warning(f'PICRUSt2 needs pandas < 3, but the TTT environment uses pandas {pd.__version__}. '
+                       'Please install PICRUSt2 in a separate conda environment (select "Separate conda environment" above).')
+        elif not installed and env_name == '':
+            # TTT environment: install the missing programs (only these, the other packages stay unchanged)
+            missing = [k for k, v in status.items() if v == False]
+            packages = ' '.join([f'"{PICRUSt2_PACKAGES[i]}"' if '>' in PICRUSt2_PACKAGES[i] else PICRUSt2_PACKAGES[i] for i in missing]) # quotes: ">" in the terminal
+            st.info(f'PICRUSt2 needs these programs in the TTT environment: {", ".join(missing)}. '
+                    'Click the button below to install them, or run this command in a terminal (with the TTT environment activated):')
+            if 'PICRUSt2 ≥ 2.6.4' in missing:
+                st.warning('Your PICRUSt2 version is too old (it does not work with pandas 3). The old version is removed (pip uninstall picrust2) and PICRUSt2 2.6.4 or newer is installed.')
+                st.code(f'pip uninstall -y picrust2\nconda install --freeze-installed -c conda-forge -c bioconda {packages}', language='bash')
+            else:
+                st.code(f'conda install --freeze-installed -c conda-forge -c bioconda {packages}', language='bash')
+            st.caption('If "r-castor" cannot be found for your computer, install it from CRAN instead: Rscript -e \'install.packages("castor", repos="https://cloud.r-project.org")\'')
+            if st.button(f'📦 Install missing programs into the TTT environment ({packages})', key='picrust2_install_button'):
+                install_picrust2_dependencies(missing)
+                if st.button('🔄 Update installation check', key='picrust2_check_after_install'):
+                    st.rerun()
+        elif not installed:
+            st.info('PICRUSt2 (or a program it needs) was not found in this conda environment. Create it in a terminal (takes a few minutes), then click "Check again":')
+            if sys.platform == 'darwin' and platform.machine() == 'arm64':
+                # Apple silicon (M1-M4): not all PICRUSt2 programs (e.g. r-castor) exist for arm64 -> use the Intel versions (run via Rosetta)
+                st.code(f'CONDA_SUBDIR=osx-64 conda create -y -n {env_name} -c conda-forge -c bioconda "picrust2>=2.6.4"\n'
+                        f'conda activate {env_name}\nconda config --env --set subdir osx-64', language='bash')
+                st.caption('Apple silicon Mac: some programs PICRUSt2 needs (e.g. r-castor) only exist for Intel Macs, so the Intel versions are installed (they run via Rosetta). '
+                           'If Rosetta is missing: softwareupdate --install-rosetta')
+            else:
+                st.code(f'conda create -y -n {env_name} -c conda-forge -c bioconda "picrust2>=2.6.4"', language='bash')
+        if st.button("🔄 Run PICRUSt2", type='primary', width='stretch', disabled=not installed):
+            picrust2_traits()
+
+########################################################################################################################
+# Read Proportions
+def page_read_proportions():
+    st.title('📈 Read Proportions')
+    st.markdown(
+        "Explore the distribution of reads across your samples: read distribution diagrams, "
+        f"read-based rarefaction to assess sequencing depth, and the read/{TTT_hash[:-1]} auto-correlation per sample.")
+    if not table_loaded():
+        return
+
+    tab1, tab2, tab3 = st.tabs(['Read Distribution', 'Rarefaction', 'Auto-correlation'])
+
+    with tab1:
+        st.write(f'### Read/{TTT_hash[:-1]} Distribution Plot')
+        col1, col2, col3 = st.columns(3)
+        with col1:
+            readdist_taxon = st.selectbox(label='Select Taxonomic Level:', options=st.session_state['taxa_cols'], index=min(2, len(st.session_state['taxa_cols'])-1), key='readdist_taxon')
             readdist_level = st.selectbox(label='Select Sample Level:', options=['Samples'] + available_metadata, key='readdist_level')
         with col2:
             readdist_mode = st.selectbox(label='Select Display Mode:', options=['Relative Reads', 'Absolute Reads', st.session_state["TTT_hash"]], key='readdist_mode')
-            readdist_nan = st.selectbox(label='Handle Missing Taxonomy:', options=['Exclude', 'Include'], key='readdist_nan')
+            readdist_nan = st.selectbox(label='Handle Missing Taxonomy:', options=['Exclude', 'Include'], key='readdist_nan', help='"Include" shows hashes without assignment at this level as "Unassigned".')
         with col3:
             readdist_color = st.selectbox(label='Select Color Mode:', options=['Color Sequence', 'Color Scale'], key='readdist_color')
-        # --- Action Button ---
-        if st.button(f"🔄 Generate Read Distribution Diagram", width='stretch'):
+            readdist_other = st.number_input(label='Lump taxa below X% into "Other":', min_value=0.0, max_value=100.0, value=0.0, step=0.5, key='readdist_other',
+                                             help='Within each sample, all taxa with a share below this value are combined into "Other". 0 = off.')
+        if readdist_other > 0:
+            st.info(f'Taxa with less than {readdist_other}% of the reads of a sample will be shown as "Other".')
+        if st.button(f"🔄 Generate Read Distribution Diagram", type='primary', width='stretch'):
             readdist_diagram()
-        st.divider()
 
-        st.write('### Circle Diagram')
-        # --- Initialize structure ---
-        col1, col2, col3 = st.columns(3)
-
-        with col1:
-            pycircos_taxon0 = st.selectbox(label='Select Outer Groups:', options=st.session_state['taxa_cols2'][:-3], index=0, key='pycircos_taxon0')
-            available_taxon1 = st.session_state['taxa_cols2'][st.session_state['taxa_cols2'].index(pycircos_taxon0)+1:]
-            pycircos_taxon1 = st.selectbox(label='Select Inner Groups:', options=available_taxon1, index=0, key='pycircos_taxon1')
-            available_taxon2 = st.session_state['taxa_cols2'][st.session_state['taxa_cols2'].index(pycircos_taxon1)+1:]
-            pycircos_taxon2 = st.selectbox(label='Alpha Diversity Measure:', options=available_taxon2, index=available_taxon2.index('Species'), key='pycircos_taxon2')
-        with col2:
-            pycircos_groups = [i for i in st.session_state['df_taxon_table'][pycircos_taxon0].unique().tolist() if i != '']
-            st.session_state['pycircos_groups'] = pycircos_groups
-            n_groups = len(pycircos_groups)
-            pycircos_cmaps_dict = {'Green': 'Greens', 'Orange': 'Oranges', 'Yellow': 'Wistia', 'Red': 'Reds',
-                                   'Blue': 'Blues', 'Lightgrey': 'Greys'}
-            if n_groups <= 6:
-                st.session_state['pycircos_colors'] = 'custom'
-                st.session_state['pycircos_cmaps_dict'] = pycircos_cmaps_dict
-                cols = st.columns(2)
-                for i, group in enumerate(pycircos_groups):
-                    with cols[i % 2]:
-                        st.selectbox(
-                            label=group,
-                            options=list(pycircos_cmaps_dict.keys()),
-                            index=i,
-                            key=f'pycircos_colors_{group}')
-            else:
-                pycircos_colors = st.selectbox(label='Select Color Mode:', options=list(pycircos_cmaps_dict.keys()), key='pycircos_colors')
-        with col3:
-            pycircos_nan = st.selectbox(label='Handle Missing Taxonomy:', options=['Exclude', 'Include'], key='pycircos_nan')
-            pycircos_inner_labels = st.selectbox(label='Inner Labels:', options=['Show', 'Hide'], key='pycircos_inner_labels')
-        # --- Action Button ---
-        if st.button(f"🔄 Generate Pycircos Diagram", width='stretch'):
-            pycircos_plot()
-        st.divider()
-
+    with tab2:
         st.write(f'### Read-based Rarefaction')
-        # --- Initialize structure ---
         col1, col2, col3 = st.columns(3)
         with col1:
             read_rarefaction_reps = st.number_input(label='Number of Repetitions:', min_value=10, max_value=5000, value=10, key='read_rarefaction_reps')
             read_rarefaction_splits = st.number_input(label='Number of Sampling Points (X-Axis):', min_value=10, max_value=100, value=10, key='read_rarefaction_splits')
         with col2:
-            read_rarefaction_taxon = st.selectbox(label='Select Taxonomic Level:', options=st.session_state['taxa_cols2'], index=6, key='read_rarefaction_taxon')
+            read_rarefaction_taxon = st.selectbox(label='Select Taxonomic Level:', options=st.session_state['taxa_cols2'], index=len(st.session_state['taxa_cols2'])-2, key='read_rarefaction_taxon')
             read_rarefaction_display = st.selectbox(label='Select Y-Axis Scaling:', options=['Absolute', 'Relative'], key='read_rarefaction_display')
         with col3:
             read_rarefaction_color = st.selectbox(label='Select Color Mode:', options=['Color Scale', 'Color Sequence', 'Single Color'], index=2, key='read_rarefaction_color')
-        st.info('Please note that read-based rarefaction analyses can take very long, especially with high sequencing depths!')
-        # --- Action Button ---
-        if st.button(f"🔄 Calculate Rarefaction Curves", width='stretch'):
+        if st.button(f"🔄 Calculate Rarefaction Curves", type='primary', width='stretch'):
             read_rarefaction()
-        st.divider()
 
+    with tab3:
         st.write(f'### Read/{TTT_hash[:-1]} Auto-correlation')
-        # --- Initialize structure ---
         st.info(f'Correlate the number of Reads and {TTT_hash} per sample.')
-        # --- Action Button ---
-        if st.button(f"🔄 Calculate Read/{TTT_hash[:-1]} Auto-correlation", width='stretch'):
+        if st.button(f"🔄 Calculate Read/{TTT_hash[:-1]} Auto-correlation", type='primary', width='stretch'):
             read_hash_autocorrelation()
-        st.divider()
 
-    ########################################################################################################################
-    st.divider()
-    st.markdown("## 🌱 Alpha Diversity")
-    if st.toggle('Show More', key='Alpha Diversity'):
-        st.success(
-            "Explore the alpha diversity of your samples in this section. "
-            "You can generate alpha diversity diagrams using various metrics and visualization types, "
-            "and visualize hierarchical relationships with PyCircos circle diagrams."
-        )
+########################################################################################################################
+# Alpha Diversity
+def page_alpha_diversity():
+    st.title('🌱 Alpha Diversity')
+    st.markdown("Explore the alpha diversity of your samples (richness, evenness, Shannon diversity) and visualise taxonomic hierarchies with circle diagrams.")
+    if not table_loaded():
+        return
 
+    tab1, tab2 = st.tabs(['Alpha Diversity Diagram', 'Circle Diagram'])
+
+    with tab1:
         st.write('### Alpha Diversity Diagram')
-        # --- Initialize structure ---
         col1, col2, col3 = st.columns(3)
         with col1:
-            alphadiv_taxon = st.selectbox(label='Alpha Diversity Measure:', options=st.session_state['taxa_cols2'], index=6, key='alphadiv_taxon')
+            alphadiv_taxon = st.selectbox(label='Alpha Diversity Measure:', options=st.session_state['taxa_cols2'], index=len(st.session_state['taxa_cols2'])-2, key='alphadiv_taxon')
             alphadiv_measure = st.selectbox(label='Alpha Diversity Calculation:', options=['Richness', 'Heip Evenness', 'Pielou Evenness', 'Shannon Diversity'], key='alphadiv_measure', help=help_alphadiv)
             if alphadiv_measure != 'Richness' and alphadiv_taxon == 'Hash':
                 alphadiv_mode = st.selectbox(label='Select Quantification:', options=['Rel. Reads'], key='alphadiv_mode')
@@ -4914,26 +7054,59 @@ if 'df_taxon_table' in st.session_state and 'table_display_name' in st.session_s
                 alphadiv_boxpoints = st.selectbox(label='Boxpoints Display:', options=['All', 'False'], key='alphadiv_boxpoints')
             else:
                 st.session_state['alphadiv_boxpoints'] = 'NAN'
-        # --- Action Button ---
-        if st.button(f"🔄 Generate {alphadiv_taxon} {alphadiv_measure} Diagram", width='stretch'):
+        if st.button(f"🔄 Generate {alphadiv_taxon} {alphadiv_measure} Diagram", type='primary', width='stretch'):
             alphadiv_diagram()
-        st.divider()
 
-    ########################################################################################################################
-    st.divider()
-    st.markdown("## 🌎 Beta Diversity")
-    if st.toggle('Show More', key='Beta Diversity'):
-        st.success(
-            "This section allows you to explore beta diversity across your samples. "
-            "You can generate distance/dissimilarity matrices, perform PCoA and NMDS analyses, "
-            "and visualize multivariate relationships between samples and groups."
-        )
-
-        st.write('### Beta Diversity Matrix')
-        # --- Initialize structure ---
+    with tab2:
+        st.write('### Circle Diagram')
+        st.caption('Outer groups (e.g. Phylum) → inner groups (e.g. Class), coloured by richness and relative reads.')
         col1, col2, col3 = st.columns(3)
         with col1:
-            betadiv_taxon = st.selectbox(label='Select Taxonomic Level:', options=st.session_state['taxa_cols2'], index=6, key='betadiv_taxon')
+            pycircos_taxon0 = st.selectbox(label='Select Outer Groups:', options=st.session_state['taxa_cols2'][:-3], index=0, key='pycircos_taxon0')
+            available_taxon1 = st.session_state['taxa_cols2'][st.session_state['taxa_cols2'].index(pycircos_taxon0)+1:]
+            pycircos_taxon1 = st.selectbox(label='Select Inner Groups:', options=available_taxon1, index=0, key='pycircos_taxon1')
+            available_taxon2 = st.session_state['taxa_cols2'][st.session_state['taxa_cols2'].index(pycircos_taxon1)+1:]
+            pycircos_taxon2 = st.selectbox(label='Alpha Diversity Measure:', options=available_taxon2, index=available_taxon2.index('Species') if 'Species' in available_taxon2 else 0, key='pycircos_taxon2')
+        with col2:
+            pycircos_groups = [i for i in st.session_state['df_taxon_table'][pycircos_taxon0].unique().tolist() if i != '']
+            st.session_state['pycircos_groups'] = pycircos_groups
+            n_groups = len(pycircos_groups)
+            pycircos_cmaps_dict = {'Green': 'Greens', 'Orange': 'Oranges', 'Yellow': 'Wistia', 'Red': 'Reds',
+                                   'Blue': 'Blues', 'Lightgrey': 'Greys'}
+            st.session_state['pycircos_cmaps_dict'] = pycircos_cmaps_dict
+            if n_groups <= 6:
+                st.session_state['pycircos_colors'] = 'custom'
+                cols = st.columns(2)
+                for i, group in enumerate(pycircos_groups):
+                    with cols[i % 2]:
+                        st.selectbox(
+                            label=group,
+                            options=list(pycircos_cmaps_dict.keys()),
+                            index=i,
+                            key=f'pycircos_colors_{group}')
+            else:
+                st.session_state['pycircos_colors'] = st.selectbox(label='Select Color Mode:', options=list(pycircos_cmaps_dict.keys()), key='w_pycircos_colors')
+        with col3:
+            pycircos_nan = st.selectbox(label='Handle Missing Taxonomy:', options=['Exclude', 'Include'], key='pycircos_nan')
+            pycircos_inner_labels = st.selectbox(label='Inner Labels:', options=['Show', 'Hide'], key='pycircos_inner_labels')
+        if st.button(f"🔄 Generate Circle Diagram", type='primary', width='stretch'):
+            pycircos_plot()
+
+########################################################################################################################
+# Beta Diversity
+def page_beta_diversity():
+    st.title('🌎 Beta Diversity')
+    st.markdown("Compare the community composition between samples: (dis)similarity matrices, PCoA, NMDS, nestedness & turnover, and RDA (effect of abiotic factors).")
+    if not table_loaded():
+        return
+
+    tab1, tab2, tab3, tab4, tab5 = st.tabs(['Beta Diversity Matrix', 'PCoA', 'NMDS', 'Nestedness & Turnover', 'RDA'])
+
+    with tab1:
+        st.write('### Beta Diversity Matrix')
+        col1, col2, col3 = st.columns(3)
+        with col1:
+            betadiv_taxon = st.selectbox(label='Select Taxonomic Level:', options=st.session_state['taxa_cols2'], index=len(st.session_state['taxa_cols2'])-2, key='betadiv_taxon')
             betadiv_level = st.selectbox(label='Select Sample Level:', options=['Samples'] + available_metadata, key='betadiv_level')
         with col2:
             betadiv_calculation = st.selectbox(label='Select Diversity Calculation:', options=['Jaccard (qualitative)', 'Bray-Curtis (quantitative)'], key='betadiv_mode')
@@ -4941,16 +7114,15 @@ if 'df_taxon_table' in st.session_state and 'table_display_name' in st.session_s
         with col3:
             betadiv_color = st.selectbox(label='Matrix Values:', options=['Show', 'Hide'], key='betadiv_labels')
             richness_nan = st.selectbox(label='Handle Missing Taxonomy:', options=['Exclude', 'Include'], key='betadiv_nan')
-        # --- Action Button ---
-        if st.button(f"🔄 Generate {betadiv_calculation} {betadiv_measure} Diagram", width='stretch'):
+        if st.button(f"🔄 Generate {betadiv_calculation} {betadiv_measure} Diagram", type='primary', width='stretch'):
             beta_diversity_matrix()
-        st.divider()
 
-        st.write('### Principle Coordinate (PCoA) Analysis')
-        # --- Initialize structure ---
+    with tab2:
+        st.write('### Principal Coordinate Analysis (PCoA)')
+        st.caption('Step 1: calculate the PCoA. Step 2: choose the axes and plot.')
         col1, col2, col3 = st.columns(3)
         with col1:
-            pcoa_taxon = st.selectbox(label='Select Taxonomic Level:', options=st.session_state['taxa_cols2'], index=6, key='pcoa_taxon')
+            pcoa_taxon = st.selectbox(label='Select Taxonomic Level:', options=st.session_state['taxa_cols2'], index=len(st.session_state['taxa_cols2'])-2, key='pcoa_taxon')
             pcoa_mode = st.selectbox(label='Select Diversity Calculation:', options=['Jaccard (qualitative)', 'Bray-Curtis (quantitative)'], key='pcoa_mode')
         with col2:
             pcoa_level = st.selectbox(label='Select Group Level:', options=['Samples'] + available_metadata, key='pcoa_level')
@@ -4959,7 +7131,7 @@ if 'df_taxon_table' in st.session_state and 'table_display_name' in st.session_s
             pcoa_color = st.selectbox(label='Select Color Mode:', options=['Color scale', 'Color sequence', 'Single Color'], key='pcoa_color')
             pcoa_groups = st.selectbox(label='Select Grouping Display:', options=['None', 'Outlines', 'Continous'], key='pcoa_groups')
         # --- Action Button 1 ---
-        if st.button(f"🔄 Calculate {pcoa_mode} Dissimilarity PCoA", width='stretch'):
+        if st.button(f"1️⃣ Calculate {pcoa_mode} Dissimilarity PCoA", type='primary', width='stretch'):
             pcoa_df, explained_variance_df, pcoa_distance_matrix_df = pcoa_calculation()
             st.session_state['pcoa_df'] = pcoa_df
             st.session_state['pcoa_distance_matrix_df'] = pcoa_distance_matrix_df
@@ -4974,17 +7146,17 @@ if 'df_taxon_table' in st.session_state and 'table_display_name' in st.session_s
                 st.selectbox(label='Select Y-Axis:', options=st.session_state['pcoa_explained_variance_dict'].keys(), index=1, key='pcoa_y')
             with col3:
                 st.selectbox(label='Select Z-Axis:', options=['None'] + list(st.session_state['pcoa_explained_variance_dict'].keys()), index=0, key='pcoa_z')
-            if st.button(f"🔄 Plot PCoA", width='stretch'):
+            if st.button(f"2️⃣ Plot PCoA", type='primary', width='stretch'):
                 pcoa_plot()
         else:
-            st.warning('Please calculate the PCoA first!')
-        st.divider()
+            st.info('Please calculate the PCoA first!')
 
-        st.write('### Non-metric Multidimensional Scaling (NMDS) Analysis')
-        # --- Initialize structure ---
+    with tab3:
+        st.write('### Non-metric Multidimensional Scaling (NMDS)')
+        st.caption('Step 1: calculate the NMDS. Step 2: plot.')
         col1, col2, col3 = st.columns(3)
         with col1:
-            nmds_taxon = st.selectbox(label='Select Taxonomic Level:', options=st.session_state['taxa_cols2'], index=6, key='nmds_taxon')
+            nmds_taxon = st.selectbox(label='Select Taxonomic Level:', options=st.session_state['taxa_cols2'], index=len(st.session_state['taxa_cols2'])-2, key='nmds_taxon')
             nmds_mode = st.selectbox(label='Select Diversity Calculation:', options=['Jaccard (qualitative)', 'Bray-Curtis (quantitative)'], key='nmds_mode')
         with col2:
             nmds_level = st.selectbox(label='Select Group Level:', options=['Samples'] + available_metadata, key='nmds_level')
@@ -4994,29 +7166,81 @@ if 'df_taxon_table' in st.session_state and 'table_display_name' in st.session_s
             nmds_groups = st.selectbox(label='Select Grouping Display:', options=['None', 'Outlines', 'Continous'], key='nmds_groups')
             nmds_axes = st.selectbox(label='Select NMDS Dimensions:', options=[2,3], index=0, key='nmds_axes')
         # --- Action Button 1 ---
-        if st.button(f"🔄 Calculate {nmds_mode} Dissimilarity NMDS", width='stretch'):
+        if st.button(f"1️⃣ Calculate {nmds_mode} Dissimilarity NMDS", type='primary', width='stretch'):
             nmds_df, nmds_stress = nmds_calculation()
             st.session_state['nmds_df'] = nmds_df
             st.session_state['nmds_stress'] = nmds_stress
         # --- Action Button 2 ---
         if 'nmds_stress' in st.session_state:
             st.info(f'NMDS stress: {st.session_state["nmds_stress"]:.2}')
-            if st.button(f"🔄 Plot NMDS", width='stretch'):
-                nmds_plot()
-        st.divider()
+            if st.button(f"2️⃣ Plot NMDS", type='primary', width='stretch'):
+                if st.session_state['nmds_df'].shape[1] != nmds_axes:
+                    st.warning('The number of NMDS dimensions was changed: please calculate the NMDS again!')
+                else:
+                    nmds_plot()
+        else:
+            st.info('Please calculate the NMDS first!')
 
-    ########################################################################################################################
-    st.divider()
-    st.markdown("## 🧪 Sample Comparison")
-    if st.toggle('Show More', key='Sample Comparison'):
-        st.success(
-            "Use this section to compare your samples based on metadata categories. "
-            "You can generate Venn diagrams to visualize shared and unique taxa between 2–3 groups. "
-            "For more than 3 categories, consider using an UpSet chart instead."
-        )
+    with tab4:
+        st.write('### Nestedness and Turnover')
+        st.caption('Splits the Jaccard distance (presence/absence) between samples into turnover (replacement of taxa) and nestedness (loss/gain of taxa). '
+                   'The sample order of the Metadata Table is used.')
+        col1, col2, col3 = st.columns(3)
+        with col1:
+            nt_taxon = st.selectbox(label='Select Taxonomic Level:', options=st.session_state['taxa_cols2'], index=len(st.session_state['taxa_cols2'])-2, key='nt_taxon')
+        with col2:
+            nt_level = st.selectbox(label='Select Sample Level:', options=['Samples'] + available_metadata, key='nt_level')
+        with col3:
+            nt_mode = st.selectbox(label='Select Comparison:', options=['Starting point', 'Adjacent samples', 'All pairwise'], key='nt_mode',
+                                   help='Starting point: first sample vs. all other samples. Adjacent samples: each sample vs. the next one. All pairwise: distribution of all pairwise comparisons.')
+        if st.button("🔄 Calculate Nestedness and Turnover", type='primary', width='stretch'):
+            nestedness_turnover()
 
+    with tab5:
+        st.write('### Redundancy Analysis (RDA)')
+        st.caption('Shows how much of the community composition is explained by abiotic factors (numeric metadata columns, e.g. temperature or pH). '
+                   'Black arrows = variables, grey arrows = taxa.')
+        df_metadata_table = st.session_state['df_metadata_table']
+        numeric_metadata = []
+        for col in available_metadata:
+            values = df_metadata_table[col].replace('', np.nan).dropna()
+            if len(values) > 0 and pd.to_numeric(values, errors='coerce').notna().all():
+                numeric_metadata.append(col)
+        if numeric_metadata == []:
+            st.info('No numeric metadata found. Please add numeric columns (e.g. temperature) to your Metadata Table first.')
+        else:
+            rda_variables = st.multiselect(label='Select Explanatory Variables (numeric metadata):', options=numeric_metadata, default=numeric_metadata[:3], key='rda_variables')
+            col1, col2, col3 = st.columns(3)
+            with col1:
+                rda_taxon = st.selectbox(label='Select Taxonomic Level:', options=st.session_state['taxa_cols2'], index=len(st.session_state['taxa_cols2'])-2, key='rda_taxon')
+                rda_measure = st.selectbox(label='Select Measure:', options=['Reads', f'{TTT_hash[:-1]} Richness'], key='rda_measure',
+                                           help=f'Reads: Hellinger-transformed relative reads. {TTT_hash[:-1]} Richness: number of {TTT_hash} per taxon (square root transformed).')
+                rda_color_level = st.selectbox(label='Color Samples By:', options=['Samples'] + available_metadata, key='rda_color_level')
+            with col2:
+                rda_topx_taxa = st.number_input(label='Number of Taxa Arrows:', min_value=0, max_value=100, value=5, key='rda_topx_taxa')
+                rda_topx_env = st.number_input(label='Number of Variable Arrows:', min_value=0, max_value=100, value=5, key='rda_topx_env')
+                rda_scale = st.number_input(label='Arrow Length (Scaling):', min_value=0.01, max_value=10.0, value=0.3, step=0.05, key='rda_scale')
+            with col3:
+                rda_color = st.selectbox(label='Select Color Mode:', options=['Color sequence', 'Color scale', 'Single Color'], key='rda_color')
+                rda_showlabels = st.selectbox(label='Scatter Labels:', options=showlabels_options, key='rda_showlabels')
+            if st.button("🔄 Calculate RDA", type='primary', width='stretch'):
+                rda_analysis()
+
+########################################################################################################################
+# Sample Comparison
+def page_sample_comparison():
+    st.title('🧪 Sample Comparison')
+    st.markdown("Compare your samples based on metadata categories: Venn diagrams (2–3 groups) and UpSet charts (any number of groups) show shared and unique taxa.")
+    if not table_loaded():
+        return
+    if available_metadata == []:
+        st.info('Please add a metadata column to your Metadata Table first.')
+        return
+
+    tab1, tab2 = st.tabs(['Venn Diagram', 'UpSet Chart'])
+
+    with tab1:
         st.write('### Venn Diagram')
-        # --- Initialize structure ---
         col1, col2, col3 = st.columns(3)
         with col1:
             venn_metadata = st.selectbox(label='Select Metadata Category:', options=available_metadata, key='venn_metadata')
@@ -5027,132 +7251,279 @@ if 'df_taxon_table' in st.session_state and 'table_display_name' in st.session_s
         with col3:
             venn_weighted = st.selectbox(label='Weighted Circle Sizes:', options=['Weighted', 'Non-weighted'], key='venn_weighted')
             venn_display = st.selectbox(label='Display Values:', options=['Values', 'Rel. Values', 'Both'], key='venn_display')
-        # --- Action Button ---
-        if len(venn_categories) >= 4:
-            st.error('Please choose a Metadata with 2-3 Categories! Use an UpSet Chart instead!')
-        elif st.button(f"🔄 Generate Venn{len(venn_categories)} Diagram", width='stretch'):
+        if len(venn_categories) >= 4 or len(venn_categories) <= 1:
+            st.error('Please choose a Metadata category with 2-3 groups!')
+        elif st.button(f"🔄 Generate Venn{len(venn_categories)} Diagram", type='primary', width='stretch'):
             venn_diagram()
-        st.divider()
 
-    ########################################################################################################################
-    st.divider()
-    st.markdown("## 🔍 Population Dynamics")
-    if st.toggle('Show More', key='Population Dynamics'):
-        st.success(
-            "Analyze population-level variation in your metabarcoding dataset. "
-            "Haplotype distribution plots allow you to examine how genetic variants within a taxon "
-            "are distributed across samples, providing insights into population structure and diversity."
-        )
+    with tab2:
+        st.write('### UpSet Chart')
+        st.caption('Like a Venn diagram, but for any number of groups: each bar shows the number of taxa found in exactly the groups marked with dots below.')
+        col1, col2, col3 = st.columns(3)
+        with col1:
+            upset_metadata = st.selectbox(label='Select Metadata Category:', options=available_metadata, key='upset_metadata')
+            upset_categories = [str(i) for i in st.session_state['df_metadata_table'][upset_metadata].unique() if i != '']
+            st.info(f"{len(upset_categories)} groups: {', '.join(list(upset_categories)[:10])}{' ...' if len(upset_categories) > 10 else ''}")
+        with col2:
+            upset_taxon_level = st.selectbox(label='Select taxonomic level:', options=st.session_state['taxa_cols2'], index=len(st.session_state['taxa_cols2'])-2, key='upset_taxon_level')
+        with col3:
+            upset_max_bars = st.number_input(label='Maximum Number of Intersections:', min_value=1, max_value=200, value=20, key='upset_max_bars')
+            upset_min_size = st.number_input(label='Minimum Intersection Size:', min_value=1, value=1, key='upset_min_size')
+        if len(upset_categories) <= 1:
+            st.error('Please choose a Metadata category with at least 2 groups!')
+        elif st.button("🔄 Generate UpSet Chart", type='primary', width='stretch'):
+            upset_chart()
 
+########################################################################################################################
+# Population Dynamics
+def page_population_dynamics():
+    st.title('🔍 Population Dynamics')
+    st.markdown(
+        "Analyze intraspecific variation: haplotype distribution plots show how the "
+        f"{TTT_hash} of a taxon are distributed across samples. Phylogenetic trees and haplotype networks show how the sequences are related.")
+    if not table_loaded():
+        return
+
+    tab1, tab2, tab3 = st.tabs(['Haplotype Distribution', 'Phylogenetic Tree', 'Haplotype Network'])
+
+    with tab1:
         st.write('### Haplotype Distribution Plot')
         col1, col2, col3 = st.columns(3)
         with col1:
-            haplotype_level = st.selectbox(label='Select Taxonomic Level:', options=st.session_state['taxa_cols'], index=6, key='haplotype_level')
+            haplotype_level = st.selectbox(label='Select Taxonomic Level:', options=st.session_state['taxa_cols'], index=len(st.session_state['taxa_cols'])-1, key='haplotype_level')
         with col2:
-            available_taxa = sorted([i for i in st.session_state['df_taxon_table'][haplotype_level].unique() if i != ''])
-            haplotype_taxa = st.multiselect(label='Select Taxa:', options=available_taxa, default=available_taxa, key='haplotype_taxa')
+            available_taxa = sorted([i for i in st.session_state['df_taxon_table'][haplotype_level].unique() if i != ''], key=str)
+            haplotype_taxa = st.multiselect(label='Select Taxa:', options=available_taxa, default=available_taxa[:10], key='haplotype_taxa')
         with col3:
             haplotype_mode = st.selectbox(label='Select Display Mode:', options=['Bar', 'Scatter'], key='haplotype_mode')
 
-        if st.button(f"🔄 Generate Haplotype Distribution Plot", width='stretch'):
-            haplotype_distribution()
-        st.divider()
+        if st.button(f"🔄 Generate Haplotype Distribution Plot", type='primary', width='stretch'):
+            if haplotype_taxa == []:
+                st.warning('Please select at least one taxon!')
+            else:
+                haplotype_distribution()
 
-    ########################################################################################################################
-    st.divider()
-    st.markdown("## 📍 Biogeography")
-    if st.toggle('Show More', key='Biogeography'):
-        st.success(
-            "Explore the biogeographic patterns of your metabarcoding data by visualizing sampling sites and taxon distributions on interactive maps. "
-            "The GBIF Occurrence Validation compares detected taxa with known occurrence records within a defined radius around each sampling site. "
-            "You can also generate distribution maps to examine how reads or relative abundances of selected taxa vary across sampling locations."
-        )
+    def phylo_selection_widgets(prefix):
+        # Selection of the sequences (shared by the tree and the network)
+        # e.g. level "Genus" + taxon "Salmo" = all ESVs of all Salmo species
+        col1, col2, col3 = st.columns(3)
+        with col1:
+            level = st.selectbox(label='Select Taxa From Level:', options=st.session_state['taxa_cols'], index=len(st.session_state['taxa_cols'])-1, key=f'{prefix}_level',
+                                 help='Select a higher taxon to include all of its taxa, e.g. "Genus" → "Salmo" = all ESVs of all Salmo species.')
+        with col2:
+            available_taxa = sorted([i for i in st.session_state['df_taxon_table'][level].unique() if i != ''], key=str)
+            taxa = st.multiselect(label='Select Taxa:', options=available_taxa, default=available_taxa[:1], key=f'{prefix}_taxa_{level}')
+        with col3:
+            label = st.selectbox(label='Tip Labels (in addition to the ID):', options=['None'] + st.session_state['taxa_cols'], index=len(st.session_state['taxa_cols']), key=f'{prefix}_label')
+            id_length = st.number_input(label='Characters of the ID shown:', min_value=4, max_value=64, value=8, key=f'{prefix}_id_length',
+                                        help='The hashes are 64 characters long - a shorter ID keeps the labels readable.')
 
-        cols = st.session_state['df_metadata_table'].columns.tolist()
-        lat_lon_check = "Latitude" in cols and "Longitude" in cols
-        if lat_lon_check == True:
-            lat_data = list(st.session_state['df_metadata_table']['Latitude'].unique()) != ['']
-            lon_data = list(st.session_state['df_metadata_table']['Longitude'].unique()) != ['']
-        else:
-            lat_data = False
-            lon_data = False
+        # Number of haplotypes (ESVs) per taxon (at the level of the tip labels, e.g. per species)
+        df_taxon_table = st.session_state['df_taxon_table']
+        df_selected = df_taxon_table[df_taxon_table[level].isin(taxa)]
+        df_selected = df_selected[df_selected[st.session_state['df_samples']].sum(axis=1) != 0]
+        count_level = label if label != 'None' else level
+        counts_df = df_selected[count_level].replace('', 'Unassigned').value_counts().rename_axis(count_level).reset_index(name=f'{TTT_hash} (haplotypes)')
+        with col2:
+            st.caption(f'{len(df_selected)} {TTT_hash} selected (max. 300).')
+            if len(counts_df) > 0:
+                st.dataframe(counts_df, hide_index=True, height=min(35 * (len(counts_df) + 1) + 3, 250))
 
-        if lat_lon_check == True and lat_data == True and lon_data == True:
-            st.write('### GBIF Occurrence Validation')
-            col1, col2 ,col3 = st.columns(3)
-            with col1:
-                available_map_styles = ["outdoors", "open-street-map", "carto-positron", "carto-darkmatter"]
-                map_style = st.selectbox(label='Select Map Style:', options=available_map_styles, index=2, key='map_style')
-                map_save = st.selectbox(label='Save Map as PDF and HTML:', options=['Yes', 'No'], index=1, key='map_save')
-            with col2:
-                map_color = st.selectbox(label='Select Color Mode:', options=['Color Scale', 'Color Sequence', 'Single Color'], index=2, key='map_color')
-                map_groups = st.selectbox(label='Select Color Group:', options=['Samples'] + available_metadata, key='map_groups')
-            with col3:
-                sample_radius = st.number_input(label='Select Sample Radius:', value=20, min_value=0, max_value=1000, key='sample_radius')
-                map_zoom = st.number_input(label='Select Map Zoom:', value=6, min_value=1, max_value=15, key='map_zoom')
-            if st.button(f"🔄 Run GBIF Occurrence Validation", width='stretch'):
-                gbif_occurrence_validation()
-            sample_map()
-            st.divider()
+        st.session_state['phylo_level'] = level
+        st.session_state['phylo_taxa'] = taxa
+        st.session_state['phylo_label'] = label
+        st.session_state['phylo_id_length'] = id_length
 
-            st.write('### Taxon Distribution Maps')
-            col1, col2 ,col3 = st.columns(3)
-            with col1:
-                available_map_styles = ["outdoors", "open-street-map", "carto-positron", "carto-darkmatter"]
-                distmap_style = st.selectbox(label='Select Map Style:', options=available_map_styles, index=2, key='distmap_style')
-                distmap_save = st.selectbox(label='Save Map as PDF and HTML:', options=['Yes', 'No'], index=1, key='distmap_save')
-            with col2:
-                distmap_level = st.selectbox(label='Select Taxonomic Level:', options=st.session_state['taxa_cols'], index=6, key='distmap_level')
-                available_taxa = sorted([i for i in st.session_state['df_taxon_table'][distmap_level].unique() if i != ''])
-                distmap_taxon = st.selectbox(label='Select Taxon:', options=available_taxa, key='distmap_taxon')
-            with col3:
-                distmap_measure = st.selectbox(label='Select Measure:', options=['Rel. Reads', st.session_state['TTT_hash']], key='distmap_measure')
-                distmap_zoom = st.number_input(label='Select Map Zoom:', value=6, min_value=1, max_value=15, key='distmap_zoom')
-            taxon_distribution_map()
-            st.divider()
+    with tab2:
+        st.write('### Phylogenetic Tree')
+        st.caption('Taxon Table → FASTA → alignment → tree. Maximum Likelihood: MAFFT alignment → IQ-TREE (best model + bootstraps). '
+                   'Neighbor-Joining: distance tree, works without extra software. Installation: conda install -c bioconda mafft iqtree')
+        phylo_selection_widgets('tree')
+        col1, col2 = st.columns(2)
+        with col1:
+            st.selectbox(label='Tree Method:', options=['Maximum Likelihood (IQ-TREE)', 'Neighbor-Joining'], key='phylo_tree_method',
+                         help='Maximum Likelihood: IQ-TREE selects the best substitution model and calculates 1000 ultrafast bootstraps (needs IQ-TREE and MAFFT). '
+                              'Neighbor-Joining: fast distance tree (p-distance), no extra software needed.')
+        with col2:
+            if st.session_state['phylo_tree_method'] == 'Neighbor-Joining':
+                st.selectbox(label='Alignment:', options=['MAFFT', 'Pairwise (Biopython)'], key='phylo_alignment_tree')
+            else:
+                st.session_state['phylo_alignment_tree'] = 'MAFFT'
+                installed = [f'{name} ✅' if find_program(programs) else f'{name} ❌' for name, programs in [('MAFFT', ['mafft']), ('IQ-TREE', ['iqtree3', 'iqtree2', 'iqtree'])]]
+                st.write('')
+                st.caption(f'Installed: {" | ".join(installed)}')
+        if st.button("🔄 Calculate Phylogenetic Tree", type='primary', width='stretch'):
+            st.session_state['phylo_alignment'] = st.session_state['phylo_alignment_tree']
+            phylogenetic_tree()
 
-        else:
-            st.info('Please add the columns "Latitude" and "Longitude" to your Metadata Table and enter the GPS coordinates!')
+    with tab3:
+        st.write('### Haplotype Network')
+        st.caption('Minimum spanning network: all haplotypes (sequences) are connected with the smallest number of mutations. '
+                   'Node size = reads or number of samples, numbers on the lines = mutations.')
+        phylo_selection_widgets('network')
+        col1, col2, col3 = st.columns(3)
+        with col1:
+            st.selectbox(label='Node Size:', options=['Reads', 'Number of samples'], key='phylo_node_size')
+        with col2:
+            st.selectbox(label='Node Color:', options=['None'] + st.session_state['taxa_cols'], index=len(st.session_state['taxa_cols']), key='phylo_color')
+            st.selectbox(label='Node Labels:', options=['Hide', 'Show'], key='phylo_network_labels')
+        with col3:
+            st.selectbox(label='Alignment:', options=['MAFFT', 'Pairwise (Biopython)'], key='phylo_alignment_network')
+        if st.button("🔄 Calculate Haplotype Network", type='primary', width='stretch'):
+            st.session_state['phylo_alignment'] = st.session_state['phylo_alignment_network']
+            haplotype_network()
 
-    ########################################################################################################################
-    st.divider()
-    st.markdown("## 📆 Time Series")
-    if st.toggle('Show More', key='Time Series'):
-        st.success(
-            "Visualize how taxon richness changes over time or across sample groups. "
-            "This time series analysis allows you to assess trends, detect seasonal patterns, or monitor experimental changes. "
-            "Confidence intervals and bootstrap repetitions can be adjusted to quantify uncertainty in richness estimates."
-        )
+########################################################################################################################
+# Time Series
+def page_time_series():
+    st.title('📆 Time Series')
+    st.markdown(
+        "Visualize how taxon richness changes over time or across sample groups: LOESS smoothing with bootstrapped confidence interval, or an animated timeline (video).")
+    if not table_loaded():
+        return
 
+    tab1, tab2 = st.tabs(['Richness Over Time', 'Animated Timeline'])
+
+    with tab1:
         st.write('### Richness Over Time')
-        # --- Initialize structure ---
         col1, col2, col3 = st.columns(3)
         with col1:
             ts_level = st.selectbox(label='Select Group Level:', options=['Samples'] + available_metadata, key='ts_level')
-            ts_taxon = st.selectbox(label='Select Taxonomic Level:', options=st.session_state['taxa_cols2'], index=6, key='ts_taxon')
+            ts_taxon = st.selectbox(label='Select Taxonomic Level:', options=st.session_state['taxa_cols2'], index=len(st.session_state['taxa_cols2'])-2, key='ts_taxon')
         with col2:
-            ts_ci = st.number_input('Select Confidence Intervall:', 0, 100, 98, key='ts_ci')
+            ts_ci = st.number_input('Select Confidence Interval (%):', 1, 99, 95, key='ts_ci')
         with col3:
-            ts_bootstraps = st.number_input('Select Bootstrap Repetitions:', 0, 5000, 100, key='ts_bootstraps')
+            ts_bootstraps = st.number_input('Select Bootstrap Repetitions:', 10, 5000, 100, key='ts_bootstraps')
 
         df_samples = st.session_state['df_samples']
-        st.info(f'Samples will be sorted on the X-axis according to the metadata table "Samples" column order: {",".join(df_samples[:3])} ... ')
-        # --- Action Button 1 ---
-        if st.button(f"🔄 Calculate Richness Over Time", width='stretch'):
+        st.info(f'Samples will be sorted on the X-axis according to the metadata table "Samples" column order: {", ".join(df_samples[:3])} ... ')
+        if st.button(f"🔄 Calculate Richness Over Time", type='primary', width='stretch'):
             time_series_richness()
 
-    ########################################################################################################################
-    st.divider()
-    st.markdown("## 🌿 GBIF Modules")
-    if st.toggle('Show More', key='GBIF Modules'):
-        st.success(
-            "The GBIF modules allow you to integrate your metabarcoding dataset with GBIF species data and tools. "
-            "You can download occurrence records, enrich your taxon table, and prepare data for submission to GBIF. "
-            "Ensure that your dataset meets the listed requirements to guarantee accurate processing and compatibility with GBIF workflows."
-        )
+    with tab2:
+        st.write('### Animated Timeline')
+        st.caption('Richness per time point (e.g. per month), optionally one line per group (e.g. per site), or one line per selected taxon (e.g. rel. reads of Brown trout, Burbot and Pike). '
+                   'Shown as a normal plot and, optionally, as an animated video where the lines draw themselves across the x-axis.')
+        if available_metadata == []:
+            st.info('Please add a time column (e.g. "Month") to your Metadata Table first.')
+        else:
+            col1, col2, col3 = st.columns(3)
+            with col1:
+                tl_x = st.selectbox(label='Time Points (X-Axis):', options=available_metadata + ['Samples'], key='tl_x',
+                                    help='"Samples": every sample is one point on the x-axis.')
+                order_options = ['Months (Jan-Dec)', 'Metadata Table order', 'Alphabetical / numerical'] if tl_x != 'Samples' else ['Metadata Table order', 'Alphabetical / numerical']
+                tl_order = st.selectbox(label='X-Axis Order:', options=order_options, key=f'tl_order_{tl_x == "Samples"}',
+                                        help='"Months" understands month names, abbreviations (Jan, Feb, ...) and numbers 1-12.')
+                st.session_state['tl_order'] = tl_order
+                tl_mode = st.selectbox(label='Show:', options=['Selected taxa', 'Richness'], key='tl_mode',
+                                       help='Richness: number of taxa. Selected taxa: one line per taxon (e.g. rel. reads of Brown trout, Burbot and Pike).')
+            with col2:
+                if tl_mode == 'Richness':
+                    tl_taxon = st.selectbox(label='Select Taxonomic Level:', options=st.session_state['taxa_cols2'], index=len(st.session_state['taxa_cols2'])-2, key='tl_taxon')
+                    tl_lines = st.selectbox(label='One Line per Group of:', options=['None'] + [i for i in available_metadata if i != tl_x], key='tl_lines')
+                else:
+                    st.session_state['tl_taxon'] = 'Species'
+                    st.session_state['tl_lines'] = 'None'
+                    tl_taxa_level = st.selectbox(label='Select Taxonomic Level:', options=st.session_state['taxa_cols'], index=len(st.session_state['taxa_cols'])-1, key='tl_taxa_level')
+                    available_taxa = sorted([i for i in st.session_state['df_taxon_table'][tl_taxa_level].unique() if i != ''], key=str)
+                    st.session_state['tl_selected_taxa'] = st.multiselect(label='Select Taxa (one line each):', options=available_taxa, default=available_taxa[:3], key=f'tl_taxa_{tl_taxa_level}')
+                    st.selectbox(label='Measure:', options=['Rel. Reads (%)', 'Reads', f'{TTT_hash} (number)'], key='tl_taxa_measure')
+                tl_calc = st.selectbox(label='Calculation per Time Point:', options=['Pooled samples', 'Mean per sample'], key='tl_calc',
+                                       help='Pooled samples: all samples of a time point together. Mean per sample: each sample separately, then the mean.')
+                tl_title = st.text_input(label='Title (optional):', value='', key='tl_title')
+            with col3:
+                tl_output = st.selectbox(label='Output:', options=['Plot', 'Plot + animated video'], key='tl_output')
+                if tl_output == 'Plot + animated video':
+                    tl_format = st.selectbox(label='Video Format:', options=['.mp4', '.gif'], key='tl_format', help='.mp4 requires ffmpeg, .gif works without.')
+                    c1, c2, c3 = st.columns(3)
+                    with c1:
+                        st.number_input(label='Duration (s):', min_value=1.0, max_value=60.0, value=4.0, step=0.5, key='tl_seconds')
+                    with c2:
+                        st.number_input(label='Hold (s):', min_value=0.0, max_value=30.0, value=1.5, step=0.5, key='tl_hold')
+                    with c3:
+                        st.number_input(label='FPS:', min_value=5, max_value=60, value=30, key='tl_fps')
+                else:
+                    st.session_state['tl_format'] = '.mp4'
+            if st.button("🔄 Create Timeline", type='primary', width='stretch'):
+                if st.session_state['tl_mode'] == 'Selected taxa' and st.session_state['tl_selected_taxa'] == []:
+                    st.warning('Please select at least one taxon!')
+                else:
+                    timeline_plot()
 
+########################################################################################################################
+# Biogeography
+def page_biogeography():
+    st.title('📍 Biogeography')
+    st.markdown(
+        "Visualize sampling sites and taxon distributions on interactive maps. "
+        "The GBIF Occurrence Validation compares detected species with known GBIF records within a radius around each sampling site.")
+    if not table_loaded():
+        return
+
+    cols = st.session_state['df_metadata_table'].columns.tolist()
+    lat_lon_check = "Latitude" in cols and "Longitude" in cols
+    if lat_lon_check == True:
+        lat_data = list(st.session_state['df_metadata_table']['Latitude'].unique()) != ['']
+        lon_data = list(st.session_state['df_metadata_table']['Longitude'].unique()) != ['']
+    else:
+        lat_data = False
+        lon_data = False
+
+    if not (lat_lon_check == True and lat_data == True and lon_data == True):
+        st.info('Please add the columns "Latitude" and "Longitude" to your Metadata Table and enter the GPS coordinates (e.g. in the "📄 Taxon Table Editor")!')
+        return
+
+    tab1, tab2 = st.tabs(['Sampling Sites & GBIF Validation', 'Taxon Distribution Maps'])
+    available_map_styles = ["outdoors", "open-street-map", "carto-positron", "carto-darkmatter"]
+
+    with tab1:
+        st.write('### Sampling Sites & GBIF Occurrence Validation')
+        col1, col2 ,col3 = st.columns(3)
+        with col1:
+            map_style = st.selectbox(label='Select Map Style:', options=available_map_styles, index=2, key='map_style')
+            map_save = st.selectbox(label='Save Map as PDF and HTML:', options=['Yes', 'No'], index=1, key='map_save')
+        with col2:
+            map_color = st.selectbox(label='Select Color Mode:', options=['Color Scale', 'Color Sequence', 'Single Color'], index=2, key='map_color')
+            map_groups = st.selectbox(label='Select Color Group:', options=['Samples'] + available_metadata, key='map_groups')
+        with col3:
+            sample_radius = st.number_input(label='Select Sample Radius (km):', value=20, min_value=0, max_value=1000, key='sample_radius')
+            map_zoom = st.number_input(label='Select Map Zoom:', value=6, min_value=1, max_value=15, key='map_zoom')
+        sample_map()
+        st.caption('The GBIF validation queries GBIF for every species and site and can take a while.')
+        if st.button(f"🔄 Run GBIF Occurrence Validation", type='primary', width='stretch'):
+            gbif_occurrence_validation()
+
+    with tab2:
+        st.write('### Taxon Distribution Maps')
+        col1, col2 ,col3 = st.columns(3)
+        with col1:
+            distmap_style = st.selectbox(label='Select Map Style:', options=available_map_styles, index=2, key='distmap_style')
+            distmap_save = st.selectbox(label='Save Map as PDF and HTML:', options=['Yes', 'No'], index=1, key='distmap_save')
+        with col2:
+            distmap_level = st.selectbox(label='Select Taxonomic Level:', options=st.session_state['taxa_cols'], index=len(st.session_state['taxa_cols'])-1, key='distmap_level')
+            available_taxa = sorted([i for i in st.session_state['df_taxon_table'][distmap_level].unique() if i != ''], key=str)
+            distmap_taxon = st.selectbox(label='Select Taxon:', options=available_taxa, key='distmap_taxon')
+        with col3:
+            distmap_measure = st.selectbox(label='Select Measure:', options=['Rel. Reads', st.session_state['TTT_hash']], key='distmap_measure')
+            distmap_zoom = st.number_input(label='Select Map Zoom:', value=6, min_value=1, max_value=15, key='distmap_zoom')
+        if distmap_taxon is not None:
+            taxon_distribution_map()
+
+########################################################################################################################
+# GBIF Modules
+def page_gbif():
+    st.title('🌿 GBIF')
+    st.markdown(
+        "Integrate your metabarcoding dataset with GBIF: convert GBIF occurrence downloads to Taxon Tables, "
+        "enrich your Taxon Table with GBIF species data, and prepare data for submission to GBIF.")
+    if not table_loaded():
+        return
+
+    tab1, tab2, tab3 = st.tabs(['Convert GBIF Occurrences', 'GBIF Validation', 'GBIF Upload (MDT)'])
+
+    with tab1:
         st.write('### GBIF Occurrence Data Conversion')
-        st.info("Download GBIF occurrence data and convert them to TTT.")
+        st.info("Download GBIF occurrence data and convert them to a TTT Taxon Table.")
         col1, col2, col3 = st.columns(3)
         with col1:
             st.write('1) Retrieve the dataset of interest from GBIF and download your records as .csv file.')
@@ -5161,96 +7532,120 @@ if 'df_taxon_table' in st.session_state and 'table_display_name' in st.session_s
             st.write('Download -> Simple occurrence data -> Catalogue of Life (Taxonomic reference) -> Create download')
         with col2:
             st.write('2) Select your local GBIF occurrence data (.csv file).')
-            gbif_csv = st.file_uploader('', key='GBIF_csv')
+            gbif_csv = st.file_uploader('GBIF occurrence data (.csv)', key='GBIF_csv', label_visibility='collapsed')
         with col3:
             st.write('3) Convert the GBIF occurrence data to the taxon table format.')
             GBIF_sample_options = ['year', 'month', 'countryCode', 'locality', 'locality+eventDate', 'locality+month', 'locality+year']
             sample_def = st.selectbox('Select Sample Format:', GBIF_sample_options, key='GBIF_sample_options_selection')
             gbif_table_name = st.text_input('Table Name:', 'GBIF occurrences', key='gbif_table_name')
-        if st.button("🔄 Convert GBIF Data to TTT", width='stretch'):
+        if st.button("🔄 Convert GBIF Data to TTT", type='primary', width='stretch'):
             if gbif_csv:
                 GBIF_csv_df = pd.read_csv(gbif_csv, sep='\t', low_memory=False).fillna('')
                 convert_gbif_to_TTT(GBIF_csv_df, gbif_table_name, sample_def)
             else:
                 st.warning('Please provide a GBIF .csv file!')
-        st.divider()
 
-        st.write('### Add GBIF Data to Taxon Table')
-        st.info("Download GBIF species data and enrich the taxon table.")
-        if st.button("🔄 Add GBIF Data", width='stretch'):
-            gbif_accession()
-        st.divider()
+    with tab2:
+        st.write('### GBIF Validation (as in APSCALE-blast)')
+        st.caption('Step 1: synonyms are replaced by their accepted name (F8). Step 2 (optional): habitats are downloaded (freshwater, marine, terrestrial). '
+                   'Step 3 (optional): species assignments are checked against GBIF occurrences in a region: '
+                   'F5 = most abundant of ambiguous taxa, F6 = no occurrence in the region (species removed), F7 = replaced by the most abundant species of the genus. '
+                   'A new Taxon Table is created (suffix "_gbif"). Requires internet.')
+        col1, col2, col3 = st.columns(3)
+        with col1:
+            gbif_val_region = st.selectbox(label='Occurrence Validation Region:', options=['None (synonyms only)', 'Continent', 'Countries', 'Lat/Lon + radius'], key='gbif_val_region')
+            if gbif_val_region == 'Continent':
+                st.selectbox(label='Continent:', options=['Europe', 'Africa', 'Asia', 'North America', 'South America', 'Oceania', 'Antarctica'], key='gbif_val_continent')
+            elif gbif_val_region == 'Countries':
+                st.text_input(label='Country codes (comma separated):', value='DE', key='gbif_val_countries', help='ISO 3166 alpha-2 codes, e.g. "DE, FR, LU".')
+            elif gbif_val_region == 'Lat/Lon + radius':
+                # default: centre of the sampling sites (if GPS coordinates are in the Metadata Table)
+                df_metadata_table = st.session_state['df_metadata_table']
+                lat_default, lon_default = 50.0, 8.0
+                if 'Latitude' in df_metadata_table.columns and 'Longitude' in df_metadata_table.columns:
+                    lats = pd.to_numeric(df_metadata_table['Latitude'], errors='coerce').dropna()
+                    lons = pd.to_numeric(df_metadata_table['Longitude'], errors='coerce').dropna()
+                    if len(lats) > 0 and len(lons) > 0:
+                        lat_default, lon_default = round(float(lats.mean()), 4), round(float(lons.mean()), 4)
+                c1, c2, c3 = st.columns(3)
+                with c1:
+                    st.number_input(label='Latitude:', value=lat_default, format='%.4f', key='gbif_val_lat')
+                with c2:
+                    st.number_input(label='Longitude:', value=lon_default, format='%.4f', key='gbif_val_lon')
+                with c3:
+                    st.number_input(label='Radius (km):', min_value=1, max_value=5000, value=50, key='gbif_val_radius')
+                st.caption('Default: centre of your sampling sites (Metadata Table).')
+        with col2:
+            st.number_input(label='Similarity Threshold (%):', min_value=0.0, max_value=100.0, value=97.0, step=0.5, key='gbif_val_similarity',
+                            help='Only assignments with at least this similarity are validated.')
+            st.checkbox(label='F7: replace species without occurrences by the most abundant species of the genus', value=False, key='gbif_val_flag7',
+                        disabled=gbif_val_region == 'None (synonyms only)')
+        with col3:
+            st.checkbox(label='Download habitats (freshwater, marine, terrestrial)', value=True, key='gbif_val_habitat')
+        if st.button("🔄 Run GBIF Validation", type='primary', width='stretch'):
+            gbif_validation()
 
+    with tab3:
         st.write('### GBIF Metabarcoding Data Toolkit')
         col1, col2, col3 = st.columns(3)
         with col1:
             gbif_target_gene = st.text_input('Target Gene:', value='', key='gbif_target_gene')
             gbif_date = st.selectbox(label='Select Collection Date Column from Metadata:', options=['None'] + available_metadata, key='gbif_date')
-            st.write('')
-            gbif_dataset_requirements = st.checkbox(label='**I have read the dataset requirements**.', value=False,
-                                                    key='gbif_dataset_requirements')
         with col2:
             gbif_fwd_primer_name = st.text_input('Forward Primer Name:', value='', key='gbif_fwd_primer_name')
             gbif_fwd_primer_seq = st.text_input('Forward Primer Seq:', value='', key='gbif_fwd_primer_seq')
-            gbif_lat = st.selectbox(label='Select Latitiude Column from Metadata:', options=['None'] + available_metadata, key='gbif_lat')
+            gbif_lat = st.selectbox(label='Select Latitude Column from Metadata:', options=['None'] + available_metadata, key='gbif_lat')
         with col3:
-            gbif_rvs_primer = st.text_input('Forward Primer Name:', value='', key='gbif_rvs_primer_name')
-            gbif_rvs_primer_seq = st.text_input('Forward Primer Seq:', value='', key='gbif_rvs_primer_seq')
+            gbif_rvs_primer = st.text_input('Reverse Primer Name:', value='', key='gbif_rvs_primer_name')
+            gbif_rvs_primer_seq = st.text_input('Reverse Primer Seq:', value='', key='gbif_rvs_primer_seq')
             gbif_lon = st.selectbox(label='Select Longitude Column from Metadata:', options=['None'] + available_metadata, key='gbif_lon')
 
-        if gbif_dataset_requirements == False:
+        with st.expander('📋 Dataset Requirements (please read first)', expanded=True):
             st.markdown("""
-            #### 📋 Dataset Requirements
             Please ensure that the following conditions apply to your dataset before proceeding:
-            - ✅ **DNA metabarcoding data**  
-              The dataset originates from a DNA metabarcoding study.
-            - ✅ **Data sharing permission**  
-              You have permission to share and process the dataset.
-            - ✅ **OTU/ASV table available**  
-              The dataset contains an OTU/ASV table with associated taxonomy and sample metadata.
-            - ✅ **Sequences available**  
-              OTU/ASV sequences are available and can be included.
-            - ✅ **Read counts included**  
-              The OTU table contains the number of **sequence reads per OTU/ASV and sample**.
-            - ✅ **Essential metadata available**  
-              Metadata such as **sampling location, date, or environmental context** is provided.
+            - ✅ **DNA metabarcoding data**: The dataset originates from a DNA metabarcoding study.
+            - ✅ **Data sharing permission**: You have permission to share and process the dataset.
+            - ✅ **OTU/ASV table available**: The dataset contains an OTU/ASV table with associated taxonomy and sample metadata.
+            - ✅ **Sequences available**: OTU/ASV sequences are available and can be included.
+            - ✅ **Read counts included**: The OTU table contains the number of **sequence reads per OTU/ASV and sample**.
+            - ✅ **Essential metadata available**: Metadata such as **sampling location, date, or environmental context** is provided.
             #### 🧹 Data Cleaning Requirements
             To ensure reliable downstream analyses, confirm the following:
-            - ⚠️ **Controls are identified**  
-              Non-sample entries (e.g., **negative controls, PCR blanks, positive controls**) are clearly identified and can be excluded, for example by removing them from the **Samples table**.
-            - ⚠️ **Contaminants are removed**  
-              Contaminant or unreliable detections (**OTUs/species/taxa**) are identified and can be excluded, for example by removing them from the **Taxonomy table**.
+            - ⚠️ **Controls are identified**: Non-sample entries (e.g., **negative controls, PCR blanks, positive controls**) are clearly identified and can be excluded, for example by removing them from the **Samples table**.
+            - ⚠️ **Contaminants are removed**: Contaminant or unreliable detections (**OTUs/species/taxa**) are identified and can be excluded, for example by removing them from the **Taxonomy table**.
             """)
+        gbif_dataset_requirements = st.checkbox(label='**I have read the dataset requirements**.', value=False, key='gbif_dataset_requirements')
 
-        if st.button("🔄 Convert Taxon Table to GBIF Upload", width='stretch'):
-            if gbif_dataset_requirements == True:
+        col1, col2 = st.columns(2)
+        with col1:
+            if st.button("🔄 Convert Taxon Table to GBIF Upload", type='primary', width='stretch', disabled=not gbif_dataset_requirements):
                 gbif_upload_conversion()
-            else:
-                st.info('Please read the GBIF dataset requirements first!')
+        with col2:
+            if st.button(label='🔗 GBIF Metabarcoding Data Toolkit (Test Environment)', width='stretch'):
+                webbrowser.open('https://mdt.gbif-test.org/dataset/new')
 
-        if st.button(label='🔗 GBIF Metabarcoding Data Toolkit (Test Environment)', width='stretch'):
-            webbrowser.open('https://mdt.gbif-test.org/dataset/new')
+########################################################################################################################
+# Ecological Status Classes
+def page_ecological_status():
+    st.title('🟢 Ecological Status Classes')
+    st.markdown(
+        "Calculate ecological status indices for freshwater ecosystems: the **European Fish Index (EFI)**, the **Diathor** diatom indices, "
+        "and convert your Taxon Table to the **Perlodes** input format.")
+    if not table_loaded():
+        return
 
-        st.divider()
+    tab1, tab2, tab3 = st.tabs(['European Fish Index (EFI)', 'Diathor', 'Perlodes'])
 
-    ########################################################################################################################
-    st.divider()
-    st.markdown("## 🟢 Ecological Status Classes")
-    if st.toggle('Show More', key='Ecological Status Classes'):
-        st.success(
-            "This section allows you to calculate widely used ecological status indices for freshwater ecosystems. "
-            "You can compute the **European Fish Index (EFI)** and **Diathor Index**, as well as convert your taxon table into formats compatible with the **Perlodes** online tool. "
-            "These indices help assess biodiversity, ecological quality, and ecosystem health based on species composition and abundance."
-        )
-
+    with tab1:
         st.write('### European Fish Index Calculation')
-        # --- Initialize structure ---
+        st.caption('Requires R. If the EFI metadata columns are missing, they are added to your Metadata Table first – fill them out and reload the table.')
         col1, col2, col3 = st.columns(3)
         with col1:
             efi_measure = st.selectbox(label='Select Diversity Measure:', options=['Presence/Absence', 'Rel. Reads', f'{TTT_hash[:-1]} Diversity'], key='efi_measure')
         with col2:
             efi_placeholder = st.selectbox(label='Add Placeholder Data:', options=['Yes', 'No'], key='efi_placeholder')
         with col3:
+            st.write('')
             efi_info = st.toggle(label='Learn More About the EFI', key="efi_info")
         if efi_info == True:
             efi_table = path_to_ttt / 'WFD_conversion' / 'efi_table.xlsx'
@@ -5258,28 +7653,22 @@ if 'df_taxon_table' in st.session_state and 'table_display_name' in st.session_s
             st.dataframe(pd.read_excel(efi_table, sheet_name='Sheet1').fillna(''), hide_index=True)
             st.write('Table 2: Available ecoregions for EFI calculation.')
             st.dataframe(pd.read_excel(efi_table, sheet_name='Sheet2').fillna(''), hide_index=True)
-            efi_map = efi_table / 'WFD_conversion', 'efi_ecoregions.png'
-        # --- Action Button ---
-        if st.button(f"🔄 Calculate EFI", width='stretch'):
+            efi_map = path_to_ttt / 'WFD_conversion' / 'efi_ecoregions.png'
+            if efi_map.exists():
+                st.image(str(efi_map), caption='EFI ecoregions')
+        if st.button(f"🔄 Calculate EFI", type='primary', width='stretch'):
             calculate_efi_index()
-        st.divider()
 
+    with tab2:
         st.write('### Diathor Index Calculation')
-        # --- Initialize structure ---
-        col1, col2, col3 = st.columns(3)
-        with col1:
-            diathor_measure = st.selectbox(label='Select Diversity Measure:', options=['Presence/Absence', 'Rel. Reads', f'{TTT_hash[:-1]} Diversity'], key='diathor_measure')
-        with col2:
-            pass
-        with col3:
-            pass
-        # --- Action Button ---
-        if st.button(f"🔄 Calculate Diathor Index", width='stretch'):
+        st.caption('Requires R and the diathor package. Progress is printed to the terminal.')
+        diathor_measure = st.selectbox(label='Select Diversity Measure:', options=['Presence/Absence', 'Rel. Reads', f'{TTT_hash[:-1]} Diversity'], key='diathor_measure')
+        if st.button(f"🔄 Calculate Diathor Index", type='primary', width='stretch'):
             calculate_diathor_index()
-        st.divider()
 
+    with tab3:
         st.write('### Perlodes Conversion')
-        # --- Initialize structure ---
+        st.caption('If the Perlodes metadata columns are missing, they are added to your Metadata Table first – fill them out and reload the table.')
         col1, col2 = st.columns([3,6])
         with col1:
             perlodes_measure = st.selectbox(label='Select Diversity Measure:', options=['Presence/Absence', 'Rel. Reads', f'{TTT_hash[:-1]} Diversity'], key='perlodes_measure')
@@ -5288,11 +7677,83 @@ if 'df_taxon_table' in st.session_state and 'table_display_name' in st.session_s
             st.write('')
             if st.button("🔗 Perlodes Online Calculation", width='stretch'):
                 webbrowser.open('https://gewaesser-bewertung-berechnung.de/index.php/methoden_berechnung.html')
-        # --- Action Button ---
-        if st.button(f"🔄 Convert To Perlodes", width='stretch'):
+        if st.button(f"🔄 Convert To Perlodes", type='primary', width='stretch'):
             convert_to_perlodes()
-        st.divider()
 
-else:
-    st.write('')
-    st.warning('Please Load a Taxon Table to continue!')
+        st.write('### Import Perlodes Results')
+        st.caption('Drop the Perlodes export file (Excel, sheet "Metrics") here. The selected metrics are added as columns to your Metadata Table '
+                   '(matched by sample name; e.g. "- [%] Habitat Pelal" becomes "Perlodes Habitat Pelal [%]").')
+        perlodes_file = st.file_uploader('Perlodes export file:', type=['xlsx'], key='perlodes_file')
+        if perlodes_file is not None:
+            try:
+                available_metrics = pd.read_excel(perlodes_file, sheet_name='Metrics')['Metric-Bezeichnung'].dropna().astype(str).unique().tolist()
+            except Exception:
+                available_metrics = []
+                st.error('This is not a Perlodes export file (sheet "Metrics" with the column "Metric-Bezeichnung" is missing).')
+            if available_metrics != []:
+                perlodes_metrics = st.multiselect('Metrics to add:', options=available_metrics,
+                                                  default=[i for i in available_metrics if i in PERLODES_METRICS], key='perlodes_metrics')
+                if st.button('📥 Add Perlodes Metrics To Metadata Table', type='primary', width='stretch'):
+                    perlodes_file.seek(0)
+                    import_perlodes_results(perlodes_file, perlodes_metrics)
+
+########################################################################################################################
+# Metadata Comparison
+def page_metadata_comparison():
+    st.title('📊 Metadata Comparison')
+    st.markdown("Plot and compare the columns of your Metadata Table (e.g. Perlodes metrics against the sampling year). "
+                "Two columns: box, violin, scatter or bar plot (with Spearman correlation). Three columns: 3D scatter plot.")
+    if not table_loaded():
+        return
+    metadata_columns = st.session_state['df_metadata_table'].columns.tolist()
+    if len(metadata_columns) < 2:
+        st.warning('Your Metadata Table has no columns to compare yet.')
+        return
+
+    col1, col2, col3, col4 = st.columns(4)
+    with col1:
+        st.selectbox('X-axis:', options=metadata_columns, index=1, key='metacomp_x')
+    with col2:
+        st.selectbox('Y-axis:', options=metadata_columns, index=min(2, len(metadata_columns)-1), key='metacomp_y')
+    with col3:
+        z_col = st.selectbox('Z-axis (3D scatter):', options=['None'] + metadata_columns, key='metacomp_z')
+    with col4:
+        st.selectbox('Display Mode:', options=['Box', 'Violin', 'Scatter', 'Bar'], key='metacomp_mode', disabled=z_col != 'None',
+                     help='Box/Violin/Bar: the X-axis values are used as groups (Bar = mean ± SD). With a Z-axis a 3D scatter plot is shown.')
+    if st.button('📊 Plot Metadata', type='primary', width='stretch'):
+        metadata_comparison()
+
+########################################################################################################################
+# Navigation
+
+pages = {
+    'Start': [
+        st.Page(page_home, title='Home', icon='🏠', url_path='home', default=True),
+        st.Page(page_create_taxon_table, title='Create Taxon Table', icon='🧬', url_path='create_taxon_table'),
+        st.Page(page_settings, title='Settings', icon='⚙️', url_path='settings'),
+    ],
+    'Taxon Table': [
+        st.Page(page_table_editor, title='Taxon Table Editor', icon='📄', url_path='table_editor'),
+        st.Page(page_basic_stats, title='Basic Stats', icon='🖥️', url_path='basic_stats'),
+        st.Page(page_table_processing, title='Table Processing', icon='🛠️', url_path='table_processing'),
+        st.Page(page_table_conversion, title='Table Conversion', icon='🔁', url_path='table_conversion'),
+        st.Page(page_traits, title='Traits', icon='🏷️', url_path='traits'),
+    ],
+    'Analyses': [
+        st.Page(page_read_proportions, title='Read Proportions', icon='📈', url_path='read_proportions'),
+        st.Page(page_alpha_diversity, title='Alpha Diversity', icon='🌱', url_path='alpha_diversity'),
+        st.Page(page_beta_diversity, title='Beta Diversity', icon='🌎', url_path='beta_diversity'),
+        st.Page(page_sample_comparison, title='Sample Comparison', icon='🧪', url_path='sample_comparison'),
+        st.Page(page_population_dynamics, title='Population Dynamics', icon='🔍', url_path='population_dynamics'),
+        st.Page(page_time_series, title='Time Series', icon='📆', url_path='time_series'),
+        st.Page(page_metadata_comparison, title='Metadata Comparison', icon='📊', url_path='metadata_comparison'),
+    ],
+    'External Data & Indices': [
+        st.Page(page_biogeography, title='Biogeography', icon='📍', url_path='biogeography'),
+        st.Page(page_gbif, title='GBIF', icon='🌿', url_path='gbif'),
+        st.Page(page_ecological_status, title='Ecological Status Classes', icon='🟢', url_path='ecological_status'),
+    ],
+}
+
+pg = st.navigation(pages, position='sidebar', expanded=True)
+pg.run()

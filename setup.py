@@ -5,7 +5,7 @@ with open("README.md", "r") as fh:
 
 setuptools.setup(
     name="taxontabletools2",
-    version="2.4.1",
+    version="3.0.1",
     author="Till-Hendrik Macher",
     author_email="macher@uni-trier.de",
     description="Taxontabletools2 - A comprehensive, platform-independent graphical user interface software to explore and visualise DNA metabarcoding data",
@@ -28,6 +28,8 @@ setuptools.setup(
         "xlsxwriter>=3.2.9",
         "biom-format>=2.1.17",
         "natsort>=8.4.0",
+        "biopython>=1.85",
+        "networkx>=3.0",
         # Statistics / ecology
         "scipy>=1.17.1,<2",
         "scikit-learn>=1.9.1,<2",
