@@ -49,6 +49,11 @@ try:
 except ImportError:
     CodonTable = None # Biopython is only needed for the ORF check
 import tables
+# Templates for the optional Python script export (file ttt_scripts.py in the same folder)
+try:
+    import ttt_scripts
+except ImportError:
+    from taxontabletools2 import ttt_scripts
 
 ########################################################################################################################
 ## supress table warning (for now)
@@ -318,20 +323,25 @@ def start_kaleido_server():
         pass
     return False
 
+def analysis_folder(folder_name):
+    # Results are saved in one sub-folder per Taxon Table: <project>/<analysis>/<table name>/
+    # e.g. TTT_projects/MyProject/Alpha_diversity/Fish_taxon_table/
+    folder = st.session_state['active_project_path'] / folder_name / st.session_state['table_display_name'].stem
+    os.makedirs(folder, exist_ok=True)
+    return folder
+
 def export_plot(folder_name, suffix, fig, lib):
 
-    table_display_name = st.session_state['table_display_name']
-    active_project_path = st.session_state['active_project_path']
-    os.makedirs(active_project_path / folder_name, exist_ok=True)
+    folder = analysis_folder(folder_name)
 
     if lib == 'matplot':
-        file_pdf = active_project_path / folder_name / f'{suffix}.pdf'
+        file_pdf = folder / f'{suffix}.pdf'
         fig.savefig(file_pdf, dpi=300, bbox_inches="tight")
         st.success(f'Saved plot as pdf!')
 
     if lib == 'plotly':
-        file_pdf = active_project_path / folder_name / f'{suffix}.pdf'
-        file_html = active_project_path / folder_name / f'{suffix}.html'
+        file_pdf = folder / f'{suffix}.pdf'
+        file_html = folder / f'{suffix}.html'
         TTT_plotly_style(fig, y_axis='keep')
         fig.update_layout(height=st.session_state['TTT_height'], width=st.session_state['TTT_width'])
         start_kaleido_server()
@@ -340,24 +350,44 @@ def export_plot(folder_name, suffix, fig, lib):
         st.success(f'Saved plot as pdf and html!')
 
 def export_table(folder_name, suffix, df, format, index=False):
-    table_display_name = st.session_state['table_display_name']
-    active_project_path = st.session_state['active_project_path']
-    os.makedirs(active_project_path / folder_name, exist_ok=True)
+    folder = analysis_folder(folder_name)
 
     if format == 'xlsx':
-        file_xlsx = active_project_path / folder_name / f'{suffix}.xlsx'
+        file_xlsx = folder / f'{suffix}.xlsx'
         df.to_excel(file_xlsx, index=index)
         return file_xlsx
 
     if format == 'csv':
-        file_csv = active_project_path / folder_name / f'{suffix}.csv'
+        file_csv = folder / f'{suffix}.csv'
         df.to_csv(file_csv, index=index)
         return file_csv
 
     if format == 'parquet':
-        file_parquet = active_project_path / folder_name / f'{suffix}.parquet.snappy'
+        file_parquet = folder / f'{suffix}.parquet.snappy'
         df.to_parquet(file_parquet)
         return file_parquet
+
+def export_analysis_script(folder_name, suffix, template_key, values):
+    # Optional (Settings -> "Export Python scripts"): save a stand-alone Python script that repeats the analysis
+    # The script is saved next to the plot: <project>/<analysis>/<table name>/<suffix>.py
+    if not st.session_state['TTT_export_scripts']:
+        return
+    folder = analysis_folder(folder_name)
+    # Variables that every script needs: the Taxon Table and the output folder
+    values = dict(values)
+    values['taxon_table_file'] = str(Path(st.session_state['table_display_name']).resolve())
+    values['output_folder'] = str(folder)
+    script = ttt_scripts.build_script(template_key, values, st.session_state['table_display_name'].name)
+    file_py = folder / f'{suffix}.py'
+    with open(file_py, 'w', encoding='utf-8') as f:
+        f.write(script)
+    st.success(f'Saved Python script: {file_py.name}')
+
+def export_processing_script(output_file, template_key, values):
+    # Scripts of the Table Processing / Conversion tools: <project>/Table_processing/<table name>/<new table name>.py
+    values = dict(values)
+    values['new_table_name'] = Path(output_file).stem
+    export_analysis_script('Table_processing', Path(output_file).stem, template_key, values)
 
 def rel_taxon_table(df_taxon_table):
     seq_loc = df_taxon_table.columns.tolist().index('Seq')
@@ -518,13 +548,9 @@ def concatenate_by_metadata(selected_metadata):
 
     output_df = df_taxon_table.loc[:, cols_p1].copy()
 
-    # sample → metadata mapping
-    sample_to_meta = (
-        df_metadata_table
-        .loc[df_metadata_table[selected_metadata] != '',
-             ['Samples', selected_metadata]]
-        .set_index('Samples')[selected_metadata]
-    )
+    # sample → metadata mapping (samples without a value are excluded)
+    keep = samples_with_metadata(selected_metadata, df_metadata_table['Samples'].values.tolist())
+    sample_to_meta = df_metadata_table.set_index('Samples').loc[keep, selected_metadata]
 
     # keep only shared samples
     valid_samples = sample_to_meta.index.intersection(df_taxon_table.columns)
@@ -542,6 +568,18 @@ def concatenate_by_metadata(selected_metadata):
     updated_samples = merged_df.columns.tolist()[seq_loc+1:]
 
     return merged_df, updated_samples
+
+def samples_with_metadata(metadata, samples):
+    # Samples that have a value for this metadata category - samples with an empty value are excluded from the analysis.
+    # Used by all tools that group or color samples by metadata, so that empty samples are handled the same everywhere.
+    df_metadata_table = st.session_state['df_metadata_table']
+    if metadata in [None, 'None', 'Samples'] or metadata not in df_metadata_table.columns:
+        return list(samples)
+    values = dict(zip(df_metadata_table['Samples'], df_metadata_table[metadata]))
+    keep = [i for i in samples if str(values.get(i, '')).strip() != '']
+    if len(keep) < len(samples):
+        st.info(f'{len(samples) - len(keep)} sample(s) without a value for "{metadata}" were excluded from the analysis.')
+    return keep
 
 def metadata_for_samples(df_metadata_table, samples, metadata):
     # Returns the metadata values in the same order as the samples (the Metadata Table can be sorted differently!)
@@ -736,6 +774,18 @@ def create_taxon_table():
                 metadata_df.to_excel(writer, sheet_name="Metadata Table", index=False)
             st.success(f'Saved Taxon Table as: {to_excel_path}')
 
+    # Optional: Python script (Settings -> "Export Python scripts")
+    if st.session_state['TTT_export_scripts']:
+        new_table_name = st.session_state['taxon_table_creation_name'] + '_taxon_table'
+        folder = st.session_state['active_project_path'] / 'Table_processing' / new_table_name
+        os.makedirs(folder, exist_ok=True)
+        values = {'read_table_file': str(Path(selected_read_table).resolve()), 'taxonomy_table_file': str(Path(selected_taxonomy_table).resolve()),
+                  'taxonomy_format': st.session_state['taxonomy_table_import_format'],
+                  'output_file': str((st.session_state['active_project_path'] / 'TaXon_tables' / f'{new_table_name}.xlsx').resolve())}
+        with open(folder / f'{new_table_name}.py', 'w', encoding='utf-8') as f:
+            f.write(ttt_scripts.build_script('create_taxon_table', values))
+        st.success(f'Saved Python script: {new_table_name}.py')
+
 ########################################################################################################################
 # Tutorial
 
@@ -759,7 +809,7 @@ def TTTutorial():
 
     st.markdown(
         """
-        - Enter the path to your **APSCALE projects directory** in the sidebar ("📂 Working directory").
+        - Enter the path to your **TTT projects directory** in the sidebar ("📂 Working directory").
         - TTT2 will automatically create a folder called **`TTT_projects`**.
         - Select your project in the sidebar (or create a new one).
         - Click **"📂 Open folder"** to access the project folder (and **"🔄 Refresh"** after copying new files into it).
@@ -1102,6 +1152,7 @@ def replicate_merging():
     )
 
     new_table_message(output_file, f'Replicates of {len(merged_columns)} samples were merged.')
+    export_processing_script(output_file, 'replicate_merging', {'suffixes': list(suffixes), 'min_replicates': cutoff_value, 'missing_replicates': missing_mode})
 
 def NC_subtraction():
     table_display_name = st.session_state['table_display_name']
@@ -1154,6 +1205,7 @@ def NC_subtraction():
     )
 
     new_table_message(output_file, f'{len(df_NC_samples)} negative controls were processed ({NC_handling}).')
+    export_processing_script(output_file, 'nc_subtraction', {'negative_controls': list(df_NC_samples), 'handling': NC_handling})
 
 def before_after_comparison():
     import pandas as pd
@@ -1272,6 +1324,7 @@ def read_based_filter():
     )
 
     new_table_message(output_file, 'Table was filtered according to the read threshold.')
+    export_processing_script(output_file, 'read_filter', {'filter_type': read_filter, 'filter_mode': read_filter_mode, 'threshold': read_filter_value})
 
 def read_based_normalisation():
     table_display_name = st.session_state['table_display_name']
@@ -1309,6 +1362,7 @@ def read_based_normalisation():
     )
 
     new_table_message(output_file, f"Table was normalised (sub-sample size = {sub_sample_size:,} reads).")
+    export_processing_script(output_file, 'normalisation', {'sub_sample_size': sub_sample_size})
 
 def taxonomic_filter():
     table_display_name = st.session_state['table_display_name']
@@ -1353,6 +1407,8 @@ def taxonomic_filter():
     )
 
     new_table_message(output_file, f'Table was filtered according to {len(selected_taxa)} selected taxa ({taxon_filter_action}): {len(df_taxon_table)} → {len(df_filtered)} {st.session_state["TTT_hash"]}.')
+    export_processing_script(output_file, 'taxonomic_filter', {'taxon_level': taxon_select, 'selected_taxa': list(selected_taxa), 'action': taxon_filter_action,
+                                                           'min_similarity': min_similarity, 'max_evalue': max_evalue, 'evalue_column': evalue_col})
 
 def sample_filter():
     table_display_name = st.session_state['table_display_name']
@@ -1391,6 +1447,7 @@ def sample_filter():
     )
 
     new_table_message(output_file, f'Table was filtered according to {len(samples_to_filter)} selected samples ({sample_filter_action}).')
+    export_processing_script(output_file, 'sample_filter', {'selected_samples': list(samples_to_filter), 'action': sample_filter_action})
 
 def empty_sample_remove():
     table_display_name = st.session_state['table_display_name']
@@ -1412,6 +1469,7 @@ def empty_sample_remove():
         out_df2 = out_df2[~out_df2['Samples'].isin(remove_samples)]
         output_file = export_taxon_table(table_display_name, out_df1, out_df2, f'min_{lc_threshold}', st.session_state['TTT_tableformat'])
         new_table_message(output_file, f'Removed {len(remove_samples)} sample(s) with <= {lc_threshold} reads.')
+        export_processing_script(output_file, 'empty_sample_removal', {'min_reads': lc_threshold})
 
 def trait_filter():
     table_display_name = st.session_state['table_display_name']
@@ -1451,6 +1509,8 @@ def trait_filter():
     )
 
     new_table_message(output_file, f'Table was filtered according to the trait "{selected_trait}".')
+    trait_values = list(selected_trait_values) if st.session_state['trait_type'] == 'string' else selected_trait_values
+    export_processing_script(output_file, 'trait_filter', {'trait': selected_trait, 'trait_type': st.session_state['trait_type'], 'trait_values': trait_values, 'action': trait_filter_action})
 
 ########################################################################################################################
 # Table conversion
@@ -1551,6 +1611,8 @@ def merge_taxon_tables():
     output_file = export_taxon_table(table_display_name, merged_taxon_table_df, export_metadata_table_df, table_merge_suffix, st.session_state['TTT_tableformat'])
 
     new_table_message(output_file, 'Tables were successfully merged!')
+    # the second table was uploaded: only its file name is known (please adjust the path in the script)
+    export_processing_script(output_file, 'merge_tables', {'second_table_file': str(df2_taxon_table_file.name)})
 
 def simplify_table(save=True):
 
@@ -1565,6 +1627,7 @@ def simplify_table(save=True):
         ## export the dataframe
         output_file = export_taxon_table(table_display_name, collapsed_df, df_metadata_table, 'simplified', st.session_state['TTT_tableformat'])
         new_table_message(output_file, f'Table was simplified: {len(df_taxon_table)} {st.session_state["TTT_hash"]} → {len(collapsed_df)} taxa.')
+        export_processing_script(output_file, 'simplify_table', {})
     else:
         return collapsed_df
 
@@ -1612,6 +1675,9 @@ def add_traits_from_file():
     species_loc = df_merged.columns.tolist().index('Species')
     st.session_state['df_traits_table'] = df_merged.columns.tolist()[species_loc+1:df_merged.columns.tolist().index('Seq')]
     st.success(f'{len(trait_cols)} trait(s) were added and the original table was updated!')
+    # the trait file was uploaded: only its file name is known (please adjust the path in the script)
+    trait_file_name = st.session_state['trait_import_table'].name if st.session_state.get('trait_import_table') is not None else 'traits.xlsx'
+    export_processing_script(f'{table_display_name.stem}_traits_added', 'add_traits', {'trait_file': trait_file_name})
 
 def sort_samples():
     table_display_name = st.session_state['table_display_name']
@@ -1632,6 +1698,7 @@ def sort_samples():
     )
     st.session_state['df_taxon_table'] = df_sorted.copy()
     st.success(f'Samples were sorted and the original table was updated!')
+    export_processing_script(f'{table_display_name.stem}_sorted', 'sort_samples', {})
 
 def sample_rename():
     table_display_name = st.session_state['table_display_name']
@@ -1664,14 +1731,14 @@ def sample_rename():
     st.session_state['df_metadata_table'] = df_metadata_table.copy()
     st.session_state['df_samples'] = df_metadata_table['Samples'].values.tolist()
     st.success(f'Samples were renamed and the original table was updated!')
+    export_processing_script(f'{table_display_name.stem}_renamed', 'rename_samples', {'name_column': sample_rename_metadata})
 
 def export_fasta():
     df_taxon_table = st.session_state['df_taxon_table'].copy()
     hashes = df_taxon_table['Hash'].values.tolist()
     sequences = df_taxon_table['Seq'].values.tolist()
 
-    output_folder = st.session_state['active_project_path'] / 'FASTA'
-    os.makedirs(output_folder, exist_ok=True)
+    output_folder = analysis_folder('FASTA')
     table_display_name = st.session_state['table_display_name']
     output_file = output_folder / f'{table_display_name.stem}_hashes.fasta'
 
@@ -1681,6 +1748,7 @@ def export_fasta():
             f.write(f'{seq}\n')
 
     st.success(f'Hashes were saved as .FASTA file!')
+    export_analysis_script('FASTA', f'{table_display_name.stem}_hashes', 'export_fasta', {})
 
 genetic_codes = {
     "Standard": 1,
@@ -1764,12 +1832,88 @@ def orf_check():
     # Summary
     n_hashes = len(n_orfs)
     n_found = orf_found.count('Yes')
+    export_processing_script(f'{table_display_name.stem}_ORF_check', 'orf_check', {'genetic_code': genetic_codes.get(orf_codon_table, 1)})
     st.success(f'ORF check finished ({orf_codon_table}): {n_found} of {n_hashes} {st.session_state["TTT_hash"]} have at least one open reading frame. '
                f'The columns "ORFs" and "ORF found" were added to the active table.')
     summary_df = pd.DataFrame({'ORFs': [0, 1, 2, 3], st.session_state['TTT_hash']: [n_orfs.count(i) for i in [0, 1, 2, 3]]})
     st.dataframe(summary_df, hide_index=True)
     if n_found < n_hashes:
         st.info(f'Tip: use "🛠️ Table Processing → Trait Filter" with the trait "ORF found" to remove {st.session_state["TTT_hash"]} without an open reading frame.')
+
+########################################################################################################################
+# NUMT Filter: removes putative NUMTs (nuclear copies of mtDNA) and other artefacts from protein-coding markers (e.g. COI)
+# Criteria as in metaMATE (Andújar et al. 2021, Molecular Ecology Resources, https://doi.org/10.1111/1755-0998.13337):
+# 1) Stop codons: no reading frame without a stop codon
+# 2) Length: the length differs from the expected length by a number that is not a multiple of 3 (indel -> frameshift)
+# 3) Abundance: much rarer than the most abundant ESV of the same taxon (optional)
+
+def numt_filter():
+    table_display_name = st.session_state['table_display_name']
+    df_taxon_table = st.session_state['df_taxon_table'].copy()
+    df_metadata_table = st.session_state['df_metadata_table'].copy()
+    df_samples = st.session_state['df_samples']
+    codon_table = st.session_state['numt_codon_table']
+    use_stop = st.session_state['numt_use_stop']
+    use_length = st.session_state['numt_use_length']
+    expected_length = st.session_state['numt_expected_length']
+    use_abundance = st.session_state['numt_use_abundance']
+    abundance_level = st.session_state['numt_abundance_level']
+    abundance_threshold = st.session_state['numt_abundance_threshold']
+    use_reference = st.session_state['numt_use_reference']
+    reference_similarity = st.session_state['numt_reference_similarity']
+
+    if CodonTable is None:
+        st.error('The NUMT filter requires Biopython. Please install it in your TTT environment: pip install biopython')
+        return
+
+    sequences = [str(i).upper().replace(' ', '') for i in df_taxon_table['Seq'].values.tolist()]
+    reads = df_taxon_table[df_samples].sum(axis=1)
+    reasons = [[] for i in sequences]
+
+    # 1) Stop codons
+    if use_stop:
+        for i, seq in enumerate(sequences):
+            if count_clean_orfs(seq, codon_table) == 0:
+                reasons[i].append('stop codon')
+
+    # 2) Length (frameshift)
+    if use_length:
+        for i, seq in enumerate(sequences):
+            if (len(seq) - expected_length) % 3 != 0:
+                reasons[i].append(f'length {len(seq)} bp (frameshift)')
+
+    # 3) Abundance: reads of the ESV compared to the most abundant ESV of the same taxon
+    if use_abundance:
+        max_reads_per_taxon = reads.groupby(df_taxon_table[abundance_level]).transform('max')
+        relative = reads / max_reads_per_taxon * 100
+        for i, (taxon, value) in enumerate(zip(df_taxon_table[abundance_level], relative)):
+            if taxon != '' and value < abundance_threshold:
+                reasons[i].append(f'{value:.2f}% of the most abundant {st.session_state["TTT_hash"][:-1]} of {taxon}')
+
+    # ESVs with a (near) perfect reference match are kept
+    if use_reference:
+        similarity = pd.to_numeric(df_taxon_table['Similarity'], errors='coerce').fillna(0).values
+        reasons = [[] if s >= reference_similarity else r for s, r in zip(similarity, reasons)]
+
+    # Remove the putative NUMTs
+    remove = [len(r) > 0 for r in reasons]
+    removed_df = df_taxon_table[remove].copy()
+    removed_df.insert(1, 'NUMT filter', ['; '.join(r) for r in reasons if len(r) > 0])
+    removed_df.insert(2, 'Reads', reads[remove].values)
+    df_filtered = df_taxon_table[[not i for i in remove]]
+
+    if removed_df.empty:
+        st.success(f'No putative NUMTs found.')
+        return
+    output_file = export_taxon_table(table_display_name, df_filtered, df_metadata_table, 'NUMTs_removed', st.session_state['TTT_tableformat'])
+    export_table('NUMT_filter', f'{table_display_name.stem}_removed_NUMTs', removed_df[['Hash', 'NUMT filter', 'Reads'] + st.session_state['taxa_cols'] + ['Seq']], 'xlsx')
+    export_script_values = {'genetic_code': genetic_codes.get(codon_table, 1), 'use_stop_codons': use_stop, 'use_length': use_length, 'expected_length': expected_length,
+                            'use_abundance': use_abundance, 'abundance_level': abundance_level, 'abundance_threshold': abundance_threshold,
+                            'use_reference': use_reference, 'reference_similarity': reference_similarity}
+    export_processing_script(output_file, 'numt_filter', export_script_values)
+    new_table_message(output_file, f'Removed {len(removed_df)} putative NUMTs ({removed_df["Reads"].sum() / reads.sum() * 100:.2f}% of the reads). '
+                                   f'The list of removed {st.session_state["TTT_hash"]} (with reasons) was saved in the folder "NUMT_filter".')
+    st.dataframe(removed_df[['Hash', 'NUMT filter', 'Reads'] + st.session_state['taxa_cols']], hide_index=True)
 
 ########################################################################################################################
 # Sample Comparison
@@ -1784,7 +1928,9 @@ def venn_diagram():
     venn_display = st.session_state['venn_display']
     venn_weighted = st.session_state['venn_weighted']
 
-    venn_categories = [i for i in sorted(df_metadata_table[venn_metadata].unique(), key=str) if i != '']
+    keep = samples_with_metadata(venn_metadata, st.session_state['df_samples']) # samples without a value are excluded
+    df_metadata_table = df_metadata_table[df_metadata_table['Samples'].isin(keep)]
+    venn_categories = [i for i in sorted(df_metadata_table[venn_metadata].unique(), key=str) if str(i).strip() != '']
 
     if len(venn_categories) not in [2, 3]:
         st.warning(f'Venn diagrams require 2 or 3 groups, but "{venn_metadata}" has {len(venn_categories)} group(s)!')
@@ -1881,6 +2027,8 @@ def venn_diagram():
         st.pyplot(fig)
 
         export_plot('Venn_diagrams', f'{name}_{venn_metadata}_{venn_taxon_level}', plt, 'matplot')
+        export_analysis_script('Venn_diagrams', f'{name}_{venn_metadata}_{venn_taxon_level}', 'venn_diagram',
+                               {'taxon_level': st.session_state['venn_taxon_level'], 'metadata': venn_metadata})
 
     elif len(venn_categories) == 3:
         name_a, name_b, name_c = venn_categories
@@ -2009,6 +2157,8 @@ def venn_diagram():
             plt,
             'matplot'
         )
+        export_analysis_script('Venn_diagrams', f'{name}_{venn_metadata}_{venn_taxon_level}', 'venn_diagram',
+                               {'taxon_level': st.session_state['venn_taxon_level'], 'metadata': venn_metadata})
 
 def upset_chart():
 
@@ -2029,7 +2179,9 @@ def upset_chart():
     upset_max_bars = st.session_state['upset_max_bars']
     upset_min_size = st.session_state['upset_min_size']
 
-    upset_categories = [i for i in sorted(df_metadata_table[upset_metadata].unique(), key=str) if i != '']
+    keep = samples_with_metadata(upset_metadata, st.session_state['df_samples']) # samples without a value are excluded
+    df_metadata_table = df_metadata_table[df_metadata_table['Samples'].isin(keep)]
+    upset_categories = [i for i in sorted(df_metadata_table[upset_metadata].unique(), key=str) if str(i).strip() != '']
     if len(upset_categories) < 2:
         st.warning(f'UpSet charts require at least 2 groups, but "{upset_metadata}" has {len(upset_categories)} group(s)!')
         return
@@ -2098,6 +2250,8 @@ def upset_chart():
     # Export
     export_plot('Venn_diagrams', f'{name}_{upset_metadata}_{upset_taxon_level}_upset', fig, 'plotly')
     export_table('Venn_diagrams', f'{name}_{upset_metadata}_{upset_taxon_level}_upset', res_df, 'xlsx', False)
+    export_script_values = {'taxon_level': st.session_state['upset_taxon_level'], 'metadata': upset_metadata, 'max_bars': upset_max_bars, 'min_size': upset_min_size}
+    export_analysis_script('Venn_diagrams', f'{name}_{upset_metadata}_{upset_taxon_level}_upset', 'upset_chart', export_script_values)
 
 ########################################################################################################################
 # Read Proportions
@@ -2187,6 +2341,9 @@ def readdist_diagram():
     other_suffix = f'_other{fig_other}' if fig_other > 0 else ''
     export_plot("Read_proportions", f"{name}_{fig_mode}_{fig_level}_{fig_taxon}{other_suffix}", fig, "plotly")
     export_table("Read_proportions", f"{name}_{fig_mode}_{fig_level}_{fig_taxon}{other_suffix}", df_data_rel, "xlsx", True)
+    export_script_values = {'taxon_level': st.session_state['readdist_taxon'], 'sample_level': fig_level, 'display_mode': fig_mode,
+                            'missing_taxonomy': fig_nan, 'other_threshold': fig_other}
+    export_analysis_script("Read_proportions", f"{name}_{fig_mode}_{fig_level}_{fig_taxon}{other_suffix}", 'read_distribution', export_script_values)
 
 def read_hash_autocorrelation():
 
@@ -2247,6 +2404,7 @@ def read_hash_autocorrelation():
     df.columns = ['Sample', 'Reads', TTT_hash]
     export_plot("Read_proportions", f"{name}_reads_{TTT_hash}_corr", fig, "plotly")
     export_table("Read_proportions", f"{name}_reads_{TTT_hash}_corr", df, "xlsx", False)
+    export_analysis_script("Read_proportions", f"{name}_reads_{TTT_hash}_corr", 'read_autocorrelation', {})
 
 def read_rarefaction():
     # Layout
@@ -2354,11 +2512,13 @@ def read_rarefaction():
 
     # Export
     export_plot("Read_proportions", f"{name}_{fig_taxon}_{fig_display.lower()}_read_rarefaction_curve", fig, "plotly")
+    export_script_values = {'taxon_level': fig_taxon, 'sampling_points': read_rarefaction_splits, 'repetitions': read_rarefaction_reps, 'y_axis': fig_display}
+    export_analysis_script("Read_proportions", f"{name}_{fig_taxon}_{fig_display.lower()}_read_rarefaction_curve", 'read_rarefaction', export_script_values)
 
     # Export multiple dfs to a single file
     try:
         active_project_path = st.session_state['active_project_path']
-        export_file = active_project_path / "Read_proportions" / f"{name}_{fig_taxon}_{fig_display.lower()}_read_rarefaction_curve.xlsx"
+        export_file = analysis_folder("Read_proportions") / f"{name}_{fig_taxon}_{fig_display.lower()}_read_rarefaction_curve.xlsx"
         with pd.ExcelWriter(export_file, engine="xlsxwriter") as writer:
             i = 0
             for sample, df in rarefaction_res.items():
@@ -2487,6 +2647,9 @@ def alphadiv_diagram():
         export_plot("Alpha_diversity", f"{name}_{fig_taxon}_{fig_measure}_{fig_mode}", fig, "plotly")
         export_table("Alpha_diversity", f"{name}_{fig_taxon}_{fig_measure}_{fig_mode}_1", df1, "xlsx", True)
         export_table("Alpha_diversity", f"{name}_{fig_taxon}_{fig_measure}_{fig_mode}_2", df2, "xlsx", True)
+        export_script_values = {'taxon_level': st.session_state['alphadiv_taxon'], 'measure': fig_measure, 'quantification': fig_mode,
+                                'display_mode': fig_layout, 'sample_level': fig_level}
+        export_analysis_script("Alpha_diversity", f"{name}_{fig_taxon}_{fig_measure}_{fig_mode}", 'alpha_diversity', export_script_values)
 
     elif fig_layout == 'Scatter':
         # Colors
@@ -2525,14 +2688,19 @@ def alphadiv_diagram():
         export_plot("Alpha_diversity", f"{name}_{fig_taxon}_{fig_measure}_{fig_mode}", fig, "plotly")
         export_table("Alpha_diversity", f"{name}_{fig_taxon}_{fig_measure}_{fig_mode}_1", df1, "xlsx", True)
         export_table("Alpha_diversity", f"{name}_{fig_taxon}_{fig_measure}_{fig_mode}_2", df2, "xlsx", True)
+        export_script_values = {'taxon_level': st.session_state['alphadiv_taxon'], 'measure': fig_measure, 'quantification': fig_mode,
+                                'display_mode': fig_layout, 'sample_level': fig_level}
+        export_analysis_script("Alpha_diversity", f"{name}_{fig_taxon}_{fig_measure}_{fig_mode}", 'alpha_diversity', export_script_values)
 
     elif fig_layout == 'Box' or fig_layout == 'Violin':
         if fig_level == 'Samples':
             st.error('Please select a metadata category instead of "Samples"!')
             return
 
-        # Collect metadata
-        test_groups = [i for i in list(df_metadata_table[fig_level].unique()) if i != '']
+        # Collect metadata (samples without a value are excluded)
+        keep = samples_with_metadata(fig_level, df_samples)
+        df_metadata_table = df_metadata_table[df_metadata_table['Samples'].isin(keep)]
+        test_groups = [i for i in list(df_metadata_table[fig_level].unique()) if str(i).strip() != '']
         # Colors
         if fig_color == 'Color Scale':
             colors = get_colors_from_scale(TTT_colorscale, len(test_groups))
@@ -2584,6 +2752,9 @@ def alphadiv_diagram():
         export_plot("Alpha_diversity", f"{name}_{fig_taxon}_{fig_measure}_{fig_mode}", fig, "plotly")
         export_table("Alpha_diversity", f"{name}_{fig_taxon}_{fig_measure}_{fig_mode}_1", df1, "xlsx", True)
         export_table("Alpha_diversity", f"{name}_{fig_taxon}_{fig_measure}_{fig_mode}_2", df2, "xlsx", True)
+        export_script_values = {'taxon_level': st.session_state['alphadiv_taxon'], 'measure': fig_measure, 'quantification': fig_mode,
+                                'display_mode': fig_layout, 'sample_level': fig_level}
+        export_analysis_script("Alpha_diversity", f"{name}_{fig_taxon}_{fig_measure}_{fig_mode}", 'alpha_diversity', export_script_values)
 
 def pycircos_plot():
 
@@ -2698,10 +2869,12 @@ def pycircos_plot():
 
     # Export
     export_plot("Alpha_diversity", f"{name}_circos_{fig_taxon0}_{fig_taxon1}_{fig_taxon2}", fig, "matplot")
+    export_script_values = {'outer_level': fig_taxon0, 'inner_level': fig_taxon1, 'richness_level': fig_taxon2, 'missing_taxonomy': fig_nan}
+    export_analysis_script("Alpha_diversity", f"{name}_circos_{fig_taxon0}_{fig_taxon1}_{fig_taxon2}", 'circos', export_script_values)
 
     # Export to multiple sheets
     active_project_path = st.session_state['active_project_path']
-    export_file = active_project_path / "Alpha_diversity" / f"{name}_circos_{fig_taxon0}_{fig_taxon1}_{fig_taxon2}.xlsx"
+    export_file = analysis_folder("Alpha_diversity") / f"{name}_circos_{fig_taxon0}_{fig_taxon1}_{fig_taxon2}.xlsx"
     with pd.ExcelWriter(export_file, engine="xlsxwriter") as writer:
         for key, values in res.items():
             df = pd.DataFrame(values)
@@ -2789,6 +2962,8 @@ def beta_diversity_matrix():
     # Export
     export_plot("Beta_diversity", f"{name}_{fig_mode}_{fig_level}_{fig_taxon}", fig, "plotly")
     export_table("Beta_diversity", f"{name}_{fig_mode}_{fig_level}_{fig_taxon}", df, "xlsx", True)
+    export_script_values = {'taxon_level': st.session_state['betadiv_taxon'], 'calculation': fig_mode, 'measure': fig_measure, 'sample_level': fig_level}
+    export_analysis_script("Beta_diversity", f"{name}_{fig_mode}_{fig_level}_{fig_taxon}", 'beta_diversity_matrix', export_script_values)
 
 def draw_outlines(fig, x_values, y_values, metadata, color):
     try:
@@ -2820,10 +2995,10 @@ def pcoa_calculation():
 
     # Handle Metadata
     if fig_level != 'Samples':
-        drop_samples = df_metadata_table[df_metadata_table[fig_level] == '']['Samples'].values.tolist()
-        if len(drop_samples) != 0:
-            df_samples = [i for i in df_samples if i not in drop_samples]
-            df_taxon_table = df_taxon_table.drop(columns=drop_samples, errors='ignore')
+        # samples without a value for the metadata category are excluded
+        keep = samples_with_metadata(fig_level, df_samples)
+        df_taxon_table = df_taxon_table.drop(columns=[i for i in df_samples if i not in keep], errors='ignore')
+        df_samples = keep
 
     if fig_taxon == 'Hash':
         df_taxon_table_simple = df_taxon_table.copy()
@@ -2869,9 +3044,10 @@ def pcoa_plot():
     fig_mode = st.session_state['pcoa_mode'] # spearman or bray curtis
     fig_taxon = st.session_state['pcoa_taxon'] # taxonomic level
     pcoa_df = st.session_state['pcoa_df']
-    df_samples = pcoa_df.index.tolist()
+    df_samples = samples_with_metadata(st.session_state['pcoa_level'], pcoa_df.index.tolist()) # samples without metadata are excluded
+    pcoa_df = pcoa_df.loc[df_samples]
     pcoa_explained_variance_dict = st.session_state['pcoa_explained_variance_dict']
-    pcoa_distance_matrix_df = st.session_state['pcoa_distance_matrix_df']
+    pcoa_distance_matrix_df = st.session_state['pcoa_distance_matrix_df'].loc[df_samples, df_samples]
     pcoa_x = st.session_state['pcoa_x']
     pcoa_y = st.session_state['pcoa_y']
     pcoa_z = st.session_state['pcoa_z']
@@ -2967,6 +3143,8 @@ def pcoa_plot():
         st.plotly_chart(fig, config=st.session_state['TTT_config'])
         export_plot("Beta_diversity", f"{name}_{fig_mode}_{fig_taxon}_PCoA", fig, "plotly")
         export_table("Beta_diversity", f"{name}_{fig_mode}_{fig_taxon}_PCoA", pcoa_df, "xlsx", True)
+        export_script_values = {'taxon_level': st.session_state['pcoa_taxon'], 'calculation': fig_mode, 'group_level': pcoa_level}
+        export_analysis_script("Beta_diversity", f"{name}_{fig_mode}_{fig_taxon}_PCoA", 'pcoa', export_script_values)
 
     else:
         # 3D PCoA
@@ -2992,6 +3170,8 @@ def pcoa_plot():
         st.plotly_chart(fig, config=st.session_state['TTT_config'])
         export_plot("Beta_diversity", f"{name}_{fig_mode}_{fig_taxon}_PCoA3D", fig, "plotly")
         export_table("Beta_diversity", f"{name}_{fig_mode}_{fig_taxon}_PCoA3D", pcoa_df, "xlsx", True)
+        export_script_values = {'taxon_level': st.session_state['pcoa_taxon'], 'calculation': fig_mode, 'group_level': pcoa_level}
+        export_analysis_script("Beta_diversity", f"{name}_{fig_mode}_{fig_taxon}_PCoA3D", 'pcoa', export_script_values)
 
 def nmds_calculation():
 
@@ -3008,10 +3188,10 @@ def nmds_calculation():
 
     # Handle Metadata
     if fig_level != 'Samples':
-        drop_samples = df_metadata_table[df_metadata_table[fig_level] == '']['Samples'].values.tolist()
-        if len(drop_samples) != 0:
-            df_samples = [i for i in df_samples if i not in drop_samples]
-            df_taxon_table = df_taxon_table.drop(columns=drop_samples, errors='ignore')
+        # samples without a value for the metadata category are excluded
+        keep = samples_with_metadata(fig_level, df_samples)
+        df_taxon_table = df_taxon_table.drop(columns=[i for i in df_samples if i not in keep], errors='ignore')
+        df_samples = keep
 
     if fig_taxon == 'Hash':
         df_taxon_table_simple = df_taxon_table.copy()
@@ -3065,7 +3245,8 @@ def nmds_plot():
     nmds_df = st.session_state['nmds_df']
     nmds_stress = st.session_state['nmds_stress']
 
-    df_samples = nmds_df.index.tolist()
+    df_samples = samples_with_metadata(nmds_level, nmds_df.index.tolist()) # samples without metadata are excluded
+    nmds_df = nmds_df.loc[df_samples]
     nmds_groups = st.session_state['nmds_groups']
     df_metadata_table = st.session_state['df_metadata_table']
     # metadata in the same order as the samples of the NMDS (samples without metadata were already removed)
@@ -3145,6 +3326,8 @@ def nmds_plot():
         st.plotly_chart(fig, config=st.session_state['TTT_config'])
         export_plot("Beta_diversity", f"{name}_{fig_mode}_{fig_taxon}_NMDS", fig, "plotly")
         export_table("Beta_diversity", f"{name}_{fig_mode}_{fig_taxon}_NMDS", nmds_df, "xlsx", True)
+        export_script_values = {'taxon_level': fig_taxon, 'calculation': fig_mode, 'group_level': nmds_level, 'n_axes': nmds_axes}
+        export_analysis_script("Beta_diversity", f"{name}_{fig_mode}_{fig_taxon}_NMDS", 'nmds', export_script_values)
 
     else:
         x_title = 'NMDS1'
@@ -3176,6 +3359,8 @@ def nmds_plot():
         st.plotly_chart(fig, config=st.session_state['TTT_config'])
         export_plot("Beta_diversity", f"{name}_{fig_mode}_{fig_taxon}_NMDS3D", fig, "plotly")
         export_table("Beta_diversity", f"{name}_{fig_mode}_{fig_taxon}_NMDS3D", nmds_df, "xlsx", True)
+        export_script_values = {'taxon_level': fig_taxon, 'calculation': fig_mode, 'group_level': nmds_level, 'n_axes': nmds_axes}
+        export_analysis_script("Beta_diversity", f"{name}_{fig_mode}_{fig_taxon}_NMDS3D", 'nmds', export_script_values)
 
 ########################################################################################################################
 # Nestedness and Turnover
@@ -3340,14 +3525,15 @@ def nestedness_turnover():
 
     # Write each dataframe to a different worksheet
     active_project_path = st.session_state['active_project_path']
-    os.makedirs(active_project_path / "Beta_diversity", exist_ok=True)
-    with pd.ExcelWriter(active_project_path / "Beta_diversity" / f"{suffix}.xlsx", engine='xlsxwriter') as writer:
+    with pd.ExcelWriter(analysis_folder("Beta_diversity") / f"{suffix}.xlsx", engine='xlsxwriter') as writer:
         summary_df.to_excel(writer, sheet_name='Summary', index=False)
         df1.to_excel(writer, sheet_name='Starting point')
         df2.to_excel(writer, sheet_name='Adjacent samples')
         df3_jaccard.to_excel(writer, sheet_name='Matrix (Jaccard)')
         df3_turnover.to_excel(writer, sheet_name='Matrix (Turnover)')
         df3_nestedness.to_excel(writer, sheet_name='Matrix (Nestedness)')
+    export_script_values = {'taxon_level': st.session_state['nt_taxon'], 'sample_level': fig_level, 'comparison': fig_mode}
+    export_analysis_script("Beta_diversity", f"{suffix}_{fig_mode.replace(' ', '_').lower()}", 'nestedness_turnover', export_script_values)
 
 ########################################################################################################################
 # RDA
@@ -3389,6 +3575,7 @@ def rda_analysis():
     if len(complete_samples) < len(df_samples):
         st.warning(f'{len(df_samples) - len(complete_samples)} sample(s) without values for all selected variables were excluded.')
     samples = [i for i in complete_samples if df_taxon_table[i].sum() != 0] # empty samples cannot be used
+    samples = samples_with_metadata(color_level, samples) # samples without a value for the color category are excluded
     meta_enc = meta_enc.loc[samples]
 
     if len(samples) <= len(variables) + 1:
@@ -3524,9 +3711,11 @@ def rda_analysis():
     # Export
     suffix = f'{name}_{group}_{measure.replace(" ", "_")}_RDA'
     export_plot("Beta_diversity", suffix, fig, "plotly")
+    export_script_values = {'taxon_level': st.session_state['rda_taxon'], 'measure': measure, 'variables': list(variables), 'color_level': color_level,
+                            'top_taxa': topx_taxa, 'arrow_scale': scale}
+    export_analysis_script("Beta_diversity", suffix, 'rda', export_script_values)
     active_project_path = st.session_state['active_project_path']
-    os.makedirs(active_project_path / "Beta_diversity", exist_ok=True)
-    with pd.ExcelWriter(active_project_path / "Beta_diversity" / f"{suffix}.xlsx", engine='xlsxwriter') as writer:
+    with pd.ExcelWriter(analysis_folder("Beta_diversity") / f"{suffix}.xlsx", engine='xlsxwriter') as writer:
         scores_df.to_excel(writer, sheet_name='Taxon-Variable scores', index=False)
         rda_res.proportion_explained.to_frame('Proportion explained').to_excel(writer, sheet_name='Explained variance')
         RDA_samples.to_excel(writer, sheet_name='Sample scores')
@@ -3535,6 +3724,411 @@ def rda_analysis():
 
 ########################################################################################################################
 # Population Dynamics
+########################################################################################################################
+# Haplotype Diversity: diversity of the haplotype (ESV) frequencies per taxon and site - more than the number of haplotypes
+# Example: Population 1 (0.80, 0.05, 0.05, 0.05, 0.05) has 5 haplotypes, but is dominated by one (effective number ~1.5);
+#          Population 2 (0.30, 0.35, 0.35) has only 3 haplotypes, but they are evenly distributed (effective number ~3)
+
+HAPDIV_METRICS = {
+    'Effective number of haplotypes (q=2)': 'Effective haplotypes (q=2)',
+    'Effective number of haplotypes (q=1)': 'Effective haplotypes (q=1)',
+    'Haplotype diversity (1 - Σp²)': 'Haplotype diversity',
+    'Evenness (effective number / richness)': 'Evenness',
+    'Frequency of the dominant haplotype': 'Dominant haplotype',
+    'Haplotype richness': 'Haplotypes',
+}
+
+HAPDIV_HELP = """
+All measures are calculated **per taxon and site** from the **haplotype frequencies** p₁, p₂, ... (the read proportions of the
+haplotypes/ESVs of a taxon at a site, together 100%).
+
+**Example** — Population 1: 80 / 5 / 5 / 5 / 5 % · Population 2: 30 / 35 / 35 %
+
+| Measure | Population 1 | Population 2 | Meaning |
+|---|---|---|---|
+| **Haplotype richness (q=0)** | 5 | 3 | Number of haplotypes. Ignores the frequencies: a haplotype with 0.1% counts as much as one with 90%. |
+| **Effective number of haplotypes (q=1)** | 2.18 | 2.99 | exp(Shannon). Every haplotype is weighted by its frequency. Rare haplotypes still count a little. |
+| **Effective number of haplotypes (q=2)** | 1.54 | 2.99 | Inverse Simpson, 1 / Σp². Mainly the common haplotypes count; rare ones (and sequencing errors) hardly matter. |
+| **Haplotype diversity (1 − Σp²)** | 0.35 | 0.67 | Probability that two randomly drawn reads belong to different haplotypes (0 = one haplotype, close to 1 = many equally common). Same idea as Nei's haplotype diversity, but without the correction for the number of individuals. |
+| **Evenness (effective number / richness)** | 0.31 | 1.00 | q=2 divided by q=0. 1 = all haplotypes equally common, close to 0 = one haplotype dominates. Not defined for a single haplotype. |
+| **Frequency of the dominant haplotype** | 0.80 | 0.35 | Share of the most common haplotype. |
+
+**Effective number of haplotypes (Hill numbers):** the number of *equally common* haplotypes that would give the same diversity.
+Population 1 has 5 haplotypes, but its diversity is the same as that of only ~1.5 equally common haplotypes.
+The order **q** sets how much the rare haplotypes count: q=0 counts all equally (= richness), q=1 weights by frequency, q=2 focuses on the
+common ones. The values always decrease (or stay the same) from q=0 to q=2 — they are only equal if all haplotypes are equally common.
+Because all Hill numbers are "numbers of haplotypes", they can be compared directly with the richness.
+
+**Plots**
+- **Heatmap:** one measure for all taxa and sites. Colors are relative to the highest value of each taxon (optional); "All taxa" = all haplotypes of all taxa together.
+  Spearman rho (optional): does the measure increase or decrease along the site order (e.g. river km)? Sites where a taxon was not found count as 0 for
+  richness, effective numbers and haplotype diversity (and are left out for evenness and the dominant haplotype).
+- **Haplotype frequencies:** the frequencies behind the heatmap for one taxon.
+- **Diversity profile:** the effective number for q = 0 to 3. Flat = even haplotypes, steep = one dominant haplotype.
+- **Richness vs. effective number:** how well does the richness reflect the diversity? Points on the 1:1 line = all haplotypes equally common.
+  Spearman rho is shown for all taxa and sites and for those with at least 2 haplotypes (single haplotypes are always at 1/1 and increase rho).
+
+**Please note:** read proportions are only a proxy for the haplotype frequencies in a population — they can be affected by PCR and primer bias
+and by how much DNA individuals release. Use the measures to compare sites and taxa within a dataset. Rare haplotypes can be sequencing
+errors or NUMTs: use the min. haplotype frequency and min. reads filters (q=2 is the least affected).
+"""
+
+def haplotype_frequency_metrics(frequencies):
+    """ Diversity of one set of haplotype frequencies (sum = 1) """
+    p = np.array([i for i in frequencies if i > 0])
+    richness = len(p)
+    sum_p2 = (p ** 2).sum()
+    shannon = -(p * np.log(p)).sum()
+    return {'Haplotypes': richness,
+            'Effective haplotypes (q=1)': round(np.exp(shannon), 3), # Hill number q=1 (exp. Shannon): all haplotypes weighted by their frequency
+            'Effective haplotypes (q=2)': round(1 / sum_p2, 3), # Hill number q=2 (inverse Simpson): number of equally common haplotypes
+            'Haplotype diversity': round(1 - sum_p2, 3), # Gini-Simpson: probability that two reads belong to different haplotypes
+            'Evenness': round((1 / sum_p2) / richness, 3) if richness > 1 else np.nan, # 1 = all haplotypes equally common
+            'Dominant haplotype': round(p.max(), 3)}
+
+def haplotype_diversity():
+    name = st.session_state['table_display_name'].stem
+    fontsize = st.session_state['TTT_fontsize']
+    df_taxon_table = st.session_state['df_taxon_table']
+    df_metadata_table = st.session_state['df_metadata_table']
+    taxon_level = st.session_state['hapdiv_level']
+    site_level = st.session_state['hapdiv_site']
+    min_reads = st.session_state['hapdiv_min_reads']
+    min_frequency = st.session_state['hapdiv_min_frequency'] / 100
+    metric_name = st.session_state['hapdiv_metric']
+    metric = HAPDIV_METRICS[metric_name]
+    show_values = st.session_state['hapdiv_values']
+    row_scale = st.session_state['hapdiv_row_scale'] # colors relative to the highest value of each taxon
+    use_spearman = st.session_state['hapdiv_spearman'] # Spearman correlation between the measure and the site order (e.g. river km)
+    site_order = st.session_state['hapdiv_site_order']
+
+    # Sites: single samples or metadata groups (samples without a value are excluded, reads of a site are summed)
+    samples = samples_with_metadata(site_level, st.session_state['df_samples'])
+    if site_level == 'Samples':
+        site_of_sample = pd.Series(samples, index=samples)
+        sites = samples
+    else:
+        site_values = df_metadata_table.set_index('Samples').loc[samples, site_level]
+        # whole numbers without decimals (e.g. river km 3.0 -> 3)
+        site_of_sample = site_values.map(lambda i: str(int(i)) if isinstance(i, float) and i.is_integer() else str(i))
+        sites = list(dict.fromkeys(site_of_sample.values))
+    if site_order == 'Alphabetical / numerical':
+        sites = sorted(sites, key=lambda i: (0, float(i), '') if pd.notna(pd.to_numeric(i, errors='coerce')) else (1, 0, str(i)))
+    df = df_taxon_table[df_taxon_table[taxon_level] != '']
+    reads = df[samples].T.groupby(site_of_sample).sum().T # ESVs x sites
+    reads.insert(0, 'Taxon', df[taxon_level].values)
+
+    # Haplotype frequencies and diversity per taxon and site
+    rows = []
+    for taxon, df_taxon in reads.groupby('Taxon'):
+        for site in sites:
+            haplotype_reads = df_taxon[site]
+            total = haplotype_reads.sum()
+            if total < min_reads:
+                continue # taxon not (or too rarely) found at this site
+            frequencies = haplotype_reads / total
+            frequencies = frequencies[frequencies >= max(min_frequency, 1e-12)]
+            frequencies = frequencies / frequencies.sum() # rare haplotypes removed -> frequencies sum up to 1 again
+            rows.append({'Taxon': taxon, 'Site': site, 'Reads': int(total), **haplotype_frequency_metrics(frequencies.values)})
+    results_df = pd.DataFrame(rows)
+    if results_df.empty:
+        st.warning(f'No taxon has at least {min_reads} reads at any site.')
+        return
+
+    # Row for all taxa together (all haplotypes of all taxa, e.g. "Fish community")
+    community_name = 'All taxa'
+    if st.session_state['hapdiv_community']:
+        for site in sites:
+            haplotype_reads = reads[site]
+            total = haplotype_reads.sum()
+            if total >= min_reads:
+                frequencies = haplotype_reads / total
+                frequencies = frequencies[frequencies >= max(min_frequency, 1e-12)]
+                rows.append({'Taxon': community_name, 'Site': site, 'Reads': int(total), **haplotype_frequency_metrics((frequencies / frequencies.sum()).values)})
+        results_df = pd.DataFrame(rows)
+
+    # Heatmap: taxa (rows) x sites (columns)
+    # Not found at a site = 0 for counts (haplotypes, effective number, diversity); empty for evenness and dominant haplotype
+    absent_value = 0 if metric in ['Haplotypes', 'Effective haplotypes (q=1)', 'Effective haplotypes (q=2)', 'Haplotype diversity'] else np.nan
+    matrix = results_df.pivot(index='Taxon', columns='Site', values=metric).reindex(columns=[i for i in sites if i in results_df['Site'].values]).fillna(absent_value)
+    # Taxa with the same value at all sites are not shown (as in the table)
+    constant = [i for i in matrix.index if matrix.loc[i].nunique(dropna=True) <= 1 and i != community_name]
+    matrix = matrix.drop(index=constant)
+    spearman_df = None # Spearman results (if selected)
+    if constant != []:
+        st.info(f'{len(constant)} taxa have the same value at all sites - they are listed in the table, but not shown in the heatmap.')
+    if matrix.empty:
+        st.warning('No taxon to show.')
+    else:
+        # Order: all taxa on top, then the taxa with the most haplotypes (ESVs)
+        n_esvs = df[taxon_level].value_counts()
+        taxa_order = sorted([i for i in matrix.index if i != community_name], key=lambda i: (-n_esvs.get(i, 0), str(i)))
+        matrix = matrix.loc[([community_name] if community_name in matrix.index else []) + taxa_order]
+
+        # Spearman correlation per taxon: measure vs. site order (site values if they are numbers, e.g. river km, otherwise their position)
+        site_positions = pd.to_numeric(pd.Series(matrix.columns), errors='coerce')
+        if site_positions.isna().any():
+            site_positions = pd.Series(range(len(matrix.columns)))
+        spearman = {}
+        if use_spearman:
+            for taxon in matrix.index:
+                values = matrix.loc[taxon].values
+                found = ~pd.isna(values)
+                if found.sum() >= 3 and len(set(values[found])) > 1:
+                    rho, p = stats.spearmanr(site_positions.values[found], values[found])
+                    spearman[taxon] = (rho, p)
+
+        # Row labels: taxon (italic if genus/species) + rho and p; bold = significant (p < 0.05)
+        names = set([i for i in df_taxon_table['Species'].unique().tolist() + df_taxon_table['Genus'].unique().tolist() if re.fullmatch(r'[A-Z][a-z-]+( .+)?', str(i))])
+        row_labels = []
+        for taxon in matrix.index:
+            label = f'<i>{taxon}</i>' if taxon in names else str(taxon)
+            if taxon in spearman:
+                rho, p = spearman[taxon]
+                rho_text, p_text = convert_r_p(rho, p)
+                label = f'{label} (rho={rho_text} p={p_text})'
+                label = f'<b>{label}</b>' if p < 0.05 else label
+            row_labels.append(label)
+
+        # Colors: relative to the highest value of each taxon (as in the values shown in each row), or absolute
+        z = matrix.div(matrix.max(axis=1).replace(0, np.nan), axis=0) if row_scale else matrix
+        z_max = 1 if row_scale else {'Haplotype diversity': 1, 'Evenness': 1, 'Dominant haplotype': 1}.get(metric, np.nanmax(matrix.values))
+        text = matrix.map(lambda v: '' if pd.isna(v) or v == 0 else (f'{v:.0f}' if metric == 'Haplotypes' else f'{v:.2f}')).values if show_values else None
+        fig = go.Figure(go.Heatmap(z=z.values, x=[str(i) for i in matrix.columns], y=row_labels, text=text, customdata=matrix.values,
+                                   texttemplate='%{text}' if show_values else None, textfont=dict(size=10),
+                                   colorscale=st.session_state['hapdiv_colorscale'], zmin=0, zmax=z_max, xgap=0.2, ygap=0.2, showscale=not row_scale,
+                                   colorbar=dict(title=metric), hovertemplate='%{y} | %{x}<br>' + metric + ': %{customdata}<extra></extra>'))
+        # line below the "all taxa" row
+        if community_name in matrix.index:
+            fig.add_shape(type='line', xref='paper', yref='y', x0=0, x1=1, y0=0.5, y1=0.5, line=dict(color='black', width=3), layer='above')
+        fig.update_yaxes(autorange='reversed', title_text='', showgrid=False, ticks='')
+        fig.update_xaxes(title_text=site_level, showgrid=False, dtick=1, tickangle=-90 if len(matrix.columns) > 8 else 0)
+        fig.update_layout(template=st.session_state['TTT_template'], font_size=fontsize, height=max(450, 30 * len(matrix) + 250))
+        TTT_plotly_style(fig, f'{metric_name} per {taxon_level.lower()} and {site_level.lower()}', y_axis='keep')
+        fig.update_xaxes(showgrid=False)
+        fig.update_yaxes(showgrid=False)
+        st.plotly_chart(fig, config=st.session_state['TTT_config'])
+        st.caption(('Colors are relative to the highest value of each taxon. ' if row_scale else '') +
+                   ('Spearman rho: measure vs. site order (bold = p < 0.05).' if use_spearman else ''))
+        export_plot('Haplotype_diversity', f'{name}_{metric.replace(" ", "_").replace("(", "").replace(")", "").replace("=", "")}_{taxon_level}_{site_level}', fig, 'plotly')
+        export_script_values = {'taxon_level': taxon_level, 'site_level': site_level, 'min_reads': min_reads,
+                                'min_frequency': st.session_state['hapdiv_min_frequency'], 'heatmap_measure': metric}
+        export_analysis_script('Haplotype_diversity', f'{name}_{metric.replace(" ", "_").replace("(", "").replace(")", "").replace("=", "")}_{taxon_level}_{site_level}', 'haplotype_diversity', export_script_values)
+        if spearman != {}:
+            spearman_df = pd.DataFrame([[t, metric, round(r, 3), p] for t, (r, p) in spearman.items()], columns=['Taxon', 'Measure', 'rho', 'p'])
+
+    # Table and export
+    st.dataframe(results_df, hide_index=True)
+    output_file = analysis_folder('Haplotype_diversity') / f'{name}_haplotype_diversity_{taxon_level}_{site_level}.xlsx'
+    os.makedirs(output_file.parent, exist_ok=True)
+    with pd.ExcelWriter(output_file, engine='xlsxwriter') as writer:
+        results_df.to_excel(writer, sheet_name='Per taxon and site', index=False)
+        if spearman_df is not None:
+            spearman_df.to_excel(writer, sheet_name='Spearman', index=False)
+        for sheet_metric in HAPDIV_METRICS.values():
+            results_df.pivot(index='Taxon', columns='Site', values=sheet_metric).to_excel(writer, sheet_name=sheet_metric[:31])
+    st.success(f'Saved the table as "Haplotype_diversity/{output_file.name}" (one sheet per measure).')
+
+########################################################################################################################
+# Hill numbers: effective number of haplotypes of order q (q=0: richness, q=1: exp. Shannon, q=2: inverse Simpson)
+
+def hill_number(frequencies, q):
+    p = np.array([i for i in frequencies if i > 0])
+    if q == 1:
+        return np.exp(-(p * np.log(p)).sum())
+    return (p ** q).sum() ** (1 / (1 - q))
+
+def haplotype_frequencies_per_site():
+    # Haplotype frequencies per taxon and site (same settings as the haplotype diversity: sites, min. reads, min. frequency)
+    # returns {(taxon, site): frequencies} and the list of sites
+    df_taxon_table = st.session_state['df_taxon_table']
+    df_metadata_table = st.session_state['df_metadata_table']
+    taxon_level = st.session_state['hapdiv_level']
+    site_level = st.session_state['hapdiv_site']
+    min_reads = st.session_state['hapdiv_min_reads']
+    min_frequency = st.session_state['hapdiv_min_frequency'] / 100
+
+    samples = samples_with_metadata(site_level, st.session_state['df_samples'])
+    if site_level == 'Samples':
+        site_of_sample = pd.Series(samples, index=samples)
+    else:
+        site_values = df_metadata_table.set_index('Samples').loc[samples, site_level]
+        site_of_sample = site_values.map(lambda i: str(int(i)) if isinstance(i, float) and i.is_integer() else str(i))
+    sites = list(dict.fromkeys(site_of_sample.values))
+    if st.session_state['hapdiv_site_order'] == 'Alphabetical / numerical':
+        sites = sorted(sites, key=lambda i: (0, float(i), '') if pd.notna(pd.to_numeric(i, errors='coerce')) else (1, 0, str(i)))
+
+    df = df_taxon_table[df_taxon_table[taxon_level] != '']
+    reads = df[samples].T.groupby(site_of_sample).sum().T # ESVs x sites
+    taxa = df[taxon_level].values
+
+    frequencies = {}
+    for taxon in list(dict.fromkeys(taxa)) + ['All taxa']:
+        taxon_reads = reads if taxon == 'All taxa' else reads[taxa == taxon]
+        for site in sites:
+            total = taxon_reads[site].sum()
+            if total < min_reads:
+                continue
+            f = taxon_reads[site] / total
+            f = f[f >= max(min_frequency, 1e-12)]
+            frequencies[(taxon, site)] = (f / f.sum()).values
+    return frequencies, sites
+
+def hill_profile_plot():
+    # Diversity profile of one taxon: effective number of haplotypes for q = 0 ... 3, one line per site
+    name = st.session_state['table_display_name'].stem
+    taxon = st.session_state['hill_taxon']
+    site_level = st.session_state['hapdiv_site']
+    frequencies, sites = haplotype_frequencies_per_site()
+    sites = [s for s in sites if (taxon, s) in frequencies]
+    if sites == []:
+        st.warning(f'{taxon} has less than {st.session_state["hapdiv_min_reads"]} reads at all sites.')
+        return
+
+    q_values = np.round(np.arange(0, 3.01, 0.05), 2)
+    profiles = pd.DataFrame({site: [hill_number(frequencies[(taxon, site)], q) for q in q_values] for site in sites}, index=q_values)
+    profiles.index.name = 'q'
+
+    fig = go.Figure()
+    colors = get_colors_from_sequence(st.session_state['TTT_colorsequence'], len(sites))
+    for site, color in zip(sites, colors):
+        fig.add_trace(go.Scatter(x=q_values, y=profiles[site], mode='lines', name=str(site), legendgroup=str(site), line=dict(color=color, width=2),
+                                 hovertemplate=f'{site}<br>q=%{{x}}: %{{y:.2f}}<extra></extra>'))
+        # points at q = 0, 1, 2 and 3 (richness, exp. Shannon, inverse Simpson, ...)
+        fig.add_trace(go.Scatter(x=[0, 1, 2, 3], y=profiles.loc[[0.0, 1.0, 2.0, 3.0], site], mode='markers', cliponaxis=False, legendgroup=str(site), showlegend=False,
+                                 marker=dict(color=color, size=st.session_state['TTT_scattersize'], line=dict(color='black', width=0.5)), hoverinfo='skip'))
+    # explanation of each order q directly in the axis labels
+    fig.update_xaxes(title_text='Order q (rare haplotypes count less and less →)', tickvals=[0, 1, 2, 3], range=[-0.3, 3.3], tickangle=0,
+                     ticktext=['<b>q=0</b><br>Richness<br>(all equal)',
+                               '<b>q=1</b><br>exp. Shannon<br>(by frequency)',
+                               '<b>q=2</b><br>Inv. Simpson<br>(common ones)',
+                               '<b>q=3</b><br>Dominant<br>haplotype'])
+    fig.update_yaxes(title_text='Effective number of haplotypes')
+    fig.update_layout(template=st.session_state['TTT_template'], font_size=st.session_state['TTT_fontsize'], showlegend=st.session_state['TTT_showlegend'],
+                      legend_title_text=site_level)
+    TTT_plotly_style(fig, f'Haplotype diversity profile of {taxon}')
+    st.plotly_chart(fig, config=st.session_state['TTT_config'])
+    st.caption('Flat line = all haplotypes equally common. Steep drop from q=0 to q=2 = one dominant haplotype and many rare ones.')
+
+    suffix = f'{name}_hill_profile_{re.sub(r"[^A-Za-z0-9]+", "_", str(taxon))}_{site_level}'
+    export_plot('Haplotype_diversity', suffix, fig, 'plotly')
+    export_script_values = {'taxon_level': st.session_state['hapdiv_level'], 'taxon': taxon, 'site_level': site_level,
+                            'min_reads': st.session_state['hapdiv_min_reads'], 'min_frequency': st.session_state['hapdiv_min_frequency']}
+    export_analysis_script('Haplotype_diversity', suffix, 'hill_profile', export_script_values)
+    profiles.round(4).to_excel(analysis_folder('Haplotype_diversity') / f'{suffix}.xlsx')
+
+def hill_richness_comparison():
+    # Haplotype richness (q=0) vs. effective number of haplotypes (q=1 or q=2) for all taxa and sites
+    name = st.session_state['table_display_name'].stem
+    q = st.session_state['hill_q']
+    site_level = st.session_state['hapdiv_site']
+    frequencies, sites = haplotype_frequencies_per_site()
+
+    df = pd.DataFrame([{'Taxon': taxon, 'Site': site, 'Haplotypes (q=0)': len(f),
+                        'Effective haplotypes (q=1)': round(hill_number(f, 1), 3), 'Effective haplotypes (q=2)': round(hill_number(f, 2), 3)}
+                       for (taxon, site), f in frequencies.items() if taxon != 'All taxa'])
+    if df.empty:
+        st.warning('No taxon with enough reads.')
+        return
+    y_col = f'Effective haplotypes (q={q})'
+
+    # Spearman: does the richness reflect the frequency-based diversity?
+    # 1) all taxa x sites, 2) only taxa x sites with at least 2 haplotypes (single haplotypes are always at 1/1 and increase rho)
+    spearman_rows = []
+    for comparison, sub in [('All', df), ('≥ 2 haplotypes', df[df['Haplotypes (q=0)'] >= 2])]:
+        if len(sub) >= 3 and sub['Haplotypes (q=0)'].nunique() > 1:
+            rho, p = stats.spearmanr(sub['Haplotypes (q=0)'], sub[y_col])
+            spearman_rows.append([comparison, len(sub), rho, p])
+    spearman_text = '<br>'.join(f'{c} (n={n}): rho={convert_r_p(r, p)[0]}, p={convert_r_p(r, p)[1]}' for c, n, r, p in spearman_rows)
+
+    fig = go.Figure()
+    max_value = df['Haplotypes (q=0)'].max()
+    fig.add_trace(go.Scatter(x=[0, max_value], y=[0, max_value], mode='lines', line=dict(color='grey', dash='dash', width=1),
+                             name='1:1 (all haplotypes equally common)', hoverinfo='skip'))
+    taxa = sorted(df['Taxon'].unique(), key=str)
+    colors = get_colors_from_sequence(st.session_state['TTT_colorsequence'], len(taxa))
+    rng = np.random.default_rng(1)
+    for taxon, color in zip(taxa, colors):
+        sub = df[df['Taxon'] == taxon]
+        jitter = rng.uniform(-0.15, 0.15, len(sub)) # richness is a whole number - small jitter so that points do not overlap
+        fig.add_trace(go.Scatter(x=sub['Haplotypes (q=0)'] + jitter, y=sub[y_col], mode='markers', name=str(taxon), text=sub['Site'],
+                                 marker=dict(color=color, size=st.session_state['TTT_scattersize'], line=dict(color='black', width=0.5)),
+                                 hovertemplate=f'{taxon} | %{{text}}<br>Haplotypes: %{{customdata}}<br>Effective (q={q}): %{{y:.2f}}<extra></extra>',
+                                 customdata=sub['Haplotypes (q=0)']))
+    fig.update_xaxes(title_text='Haplotype richness (q=0)', dtick=1)
+    fig.update_yaxes(title_text=f'Effective number of haplotypes (q={q})')
+    fig.update_layout(template=st.session_state['TTT_template'], font_size=st.session_state['TTT_fontsize'], showlegend=st.session_state['TTT_showlegend'])
+    # Spearman results in a box in the upper left corner (does not cut off like a long title)
+    fig.add_annotation(text=f'<b>Spearman</b><br>{spearman_text}', xref='paper', yref='paper', x=0.02, y=0.98, xanchor='left', yanchor='top',
+                       showarrow=False, align='left', bgcolor='rgba(255,255,255,0.85)', bordercolor='black', borderwidth=0.5,
+                       font=dict(size=st.session_state['TTT_fontsize'] * 0.8))
+    TTT_plotly_style(fig, f'Haplotype richness vs. effective number (q={q})')
+    st.plotly_chart(fig, config=st.session_state['TTT_config'])
+    st.caption(f'Each point = one taxon at one {site_level.lower()}. Points below the 1:1 line: the haplotypes are not equally common, '
+               'so richness overestimates the diversity.')
+
+    suffix = f'{name}_richness_vs_hill_q{q}_{site_level}'
+    export_plot('Haplotype_diversity', suffix, fig, 'plotly')
+    export_script_values = {'taxon_level': st.session_state['hapdiv_level'], 'site_level': site_level, 'q': q,
+                            'min_reads': st.session_state['hapdiv_min_reads'], 'min_frequency': st.session_state['hapdiv_min_frequency']}
+    export_analysis_script('Haplotype_diversity', suffix, 'richness_vs_hill', export_script_values)
+    with pd.ExcelWriter(analysis_folder('Haplotype_diversity') / f'{suffix}.xlsx', engine='xlsxwriter') as writer:
+        df.to_excel(writer, sheet_name='Per taxon and site', index=False)
+        pd.DataFrame([[f'Haplotypes (q=0) vs. {y_col}', c, n, r, p] for c, n, r, p in spearman_rows],
+                     columns=['Comparison', 'Taxa x sites', 'n', 'rho', 'p']).to_excel(writer, sheet_name='Spearman', index=False)
+
+def haplotype_frequency_plot():
+    # Haplotype frequencies of one taxon per site (stacked bars, 100% per site)
+    name = st.session_state['table_display_name'].stem
+    df_taxon_table = st.session_state['df_taxon_table']
+    df_metadata_table = st.session_state['df_metadata_table']
+    taxon_level = st.session_state['hapdiv_level']
+    site_level = st.session_state['hapdiv_site']
+    taxon = st.session_state['hapdiv_taxon']
+    min_reads = st.session_state['hapdiv_min_reads']
+
+    samples = samples_with_metadata(site_level, st.session_state['df_samples'])
+    site_of_sample = pd.Series(samples, index=samples) if site_level == 'Samples' else df_metadata_table.set_index('Samples').loc[samples, site_level].astype(str)
+    df = df_taxon_table[df_taxon_table[taxon_level] == taxon]
+    reads = df[samples].T.groupby(site_of_sample, sort=False).sum().T
+    reads.index = df['Hash'].astype(str).values
+    reads = reads.loc[reads.sum(axis=1) > 0, reads.sum() >= min_reads]
+    if reads.empty:
+        st.warning(f'{taxon} has less than {min_reads} reads at all sites.')
+        return
+    frequencies = reads / reads.sum() * 100
+    frequencies = frequencies.loc[frequencies.mean(axis=1).sort_values(ascending=False).index] # most common haplotype first
+    reads = reads.loc[frequencies.index]
+    full_hashes = frequencies.index.tolist()
+    frequencies.index = [i[:8] for i in full_hashes] # short IDs in the plot
+
+    fig = go.Figure()
+    colors = get_colors_from_sequence(st.session_state['TTT_colorsequence'], len(frequencies))
+    for haplotype, color in zip(frequencies.index, colors):
+        fig.add_trace(go.Bar(x=[str(i) for i in frequencies.columns], y=frequencies.loc[haplotype], name=haplotype, marker_color=color,
+                             hovertemplate=f'{haplotype}<br>%{{x}}: %{{y:.1f}}%<extra></extra>'))
+    fig.update_layout(barmode='stack', template=st.session_state['TTT_template'], font_size=st.session_state['TTT_fontsize'],
+                      showlegend=st.session_state['TTT_showlegend'], legend_title_text=st.session_state['TTT_hash'])
+    fig.update_yaxes(title_text='Haplotype frequency (%)')
+    fig.update_xaxes(title_text=site_level)
+    TTT_plotly_style(fig, f'Haplotype frequencies of {taxon}', y_axis='percent')
+    st.plotly_chart(fig, config=st.session_state['TTT_config'])
+    suffix = f'{name}_haplotype_frequencies_{re.sub(r"[^A-Za-z0-9]+", "_", str(taxon))}_{site_level}'
+    export_plot('Haplotype_diversity', suffix, fig, 'plotly')
+
+    # Excel: frequencies (%) and reads per haplotype and site
+    output_file = analysis_folder('Haplotype_diversity') / f'{suffix}.xlsx'
+    with pd.ExcelWriter(output_file, engine='xlsxwriter') as writer:
+        for sheet, table in [('Frequencies (%)', frequencies.round(3)), ('Reads', reads)]:
+            table = table.copy()
+            table.index = full_hashes
+            table.insert(0, taxon_level, taxon)
+            table.index.name = 'Hash'
+            table.to_excel(writer, sheet_name=sheet)
+    st.success(f'Saved the frequencies as "Haplotype_diversity/{output_file.name}".')
+    export_script_values = {'taxon_level': taxon_level, 'taxon': taxon, 'site_level': site_level, 'min_reads': min_reads}
+    export_analysis_script('Haplotype_diversity', suffix, 'haplotype_frequencies', export_script_values)
+
 def haplotype_distribution():
     # Layout
     fontsize = st.session_state['TTT_fontsize']
@@ -3598,6 +4192,8 @@ def haplotype_distribution():
     # Dataframe
     res_df = pd.DataFrame(output_lst, columns=['Taxon'] + df_samples)
     export_table("Haplotypes", f'{name}_{haplotype_level}_{haplotype_mode}', res_df, "xlsx")
+    export_script_values = {'taxon_level': haplotype_level, 'selected_taxa': list(haplotype_taxa), 'display_mode': haplotype_mode}
+    export_analysis_script('Haplotypes', f'{name}_{haplotype_level}_{haplotype_mode}', 'haplotype_distribution', export_script_values)
 
 ########################################################################################################################
 # Phylogenetic Tree & Haplotype Network
@@ -3736,7 +4332,7 @@ def phylo_distances(df):
 
     # Export FASTA (+ alignment)
     name = st.session_state['table_display_name'].stem
-    output_folder = st.session_state['active_project_path'] / 'Phylogeny'
+    output_folder = analysis_folder('Phylogeny')
     os.makedirs(output_folder, exist_ok=True)
     with open(output_folder / f'{name}_phylogeny.fasta', 'w') as f:
         for label, seq in zip(df['TTT_label'], sequences):
@@ -3787,7 +4383,7 @@ def phylogenetic_tree():
 
     if tree_method == 'Maximum Likelihood (IQ-TREE)':
         # IQ-TREE: best substitution model (ModelFinder) + 1000 ultrafast bootstraps
-        output_folder = st.session_state['active_project_path'] / 'Phylogeny'
+        output_folder = analysis_folder('Phylogeny')
         prefix = output_folder / f'{name}_iqtree'
         aln_fasta = output_folder / f'{name}_iqtree_input.fasta'
         with open(aln_fasta, 'w') as f:
@@ -3857,25 +4453,122 @@ def phylogenetic_tree():
 
     # Export
     suffix = f'{name}_{"ML" if tree_method == "Maximum Likelihood (IQ-TREE)" else "NJ"}_tree'
-    output_folder = st.session_state['active_project_path'] / 'Phylogeny'
+    output_folder = analysis_folder('Phylogeny')
     Phylo.write(tree, output_folder / f'{suffix}.nwk', 'newick')
     export_plot('Phylogeny', suffix, fig, 'matplot')
     plt.close(fig)
     st.success(f'Tree saved as "Phylogeny/{suffix}.nwk" (Newick, e.g. for iTOL or FigTree).')
+    export_script_values = {'selection_level': st.session_state['phylo_level'], 'selected_taxa': list(st.session_state['phylo_taxa']),
+                            'label_level': st.session_state['phylo_label'], 'id_length': st.session_state['phylo_id_length'],
+                            'alignment': method, 'tree_method': tree_method}
+    export_analysis_script('Phylogeny', suffix, 'phylogenetic_tree', export_script_values)
 
-def haplotype_network():
+def haplotype_node_shares(df, color_by, color_level, samples, node_size):
+    # Share of each color group per haplotype (pie chart). Taxon: one group per haplotype; Metadata: reads or samples per group
+    if color_by == 'None':
+        return pd.DataFrame({'All': 1.0}, index=df.index)
+    if color_by == 'Taxon':
+        groups = df[color_level].replace('', 'Unassigned')
+        return pd.get_dummies(groups).astype(float).set_index(df.index)
+    sample_groups = pd.Series(metadata_for_samples(st.session_state['df_metadata_table'], samples, color_level), index=samples)
+    values = df[samples] if node_size == 'Reads' else (df[samples] > 0).astype(int)
+    shares = values.T.groupby(sample_groups).sum().T # haplotypes x metadata groups
+    return shares.div(shares.sum(axis=1).replace(0, np.nan), axis=0).fillna(0)
+
+def add_pie_nodes(fig, pos, radius, shares, group_colors):
+    # Nodes as pie charts with solid colors (haplotype and co-occurrence network):
+    # one trace per color group, each slice is a filled polygon; shares = nodes x groups (each row sums to 1)
+    for group, color in group_colors.items():
+        xs, ys = [], []
+        for n, (index, row) in enumerate(shares.iterrows()):
+            start = shares.loc[index, :group].sum() - row[group] # slices of the previous groups come first
+            if row[group] <= 0:
+                continue
+            angles = 2 * np.pi * np.linspace(start, start + row[group], max(3, int(60 * row[group])))
+            x, y = pos[n]
+            slice_x = [x] + list(x + radius[n] * np.cos(angles)) + [x] if row[group] < 1 else list(x + radius[n] * np.cos(angles))
+            slice_y = [y] + list(y + radius[n] * np.sin(angles)) + [y] if row[group] < 1 else list(y + radius[n] * np.sin(angles))
+            xs += slice_x + [None]
+            ys += slice_y + [None]
+        fig.add_trace(go.Scatter(x=xs, y=ys, mode='lines', fill='toself', fillcolor=color, line=dict(color='black', width=0.8),
+                                 hoverinfo='skip', showlegend=False))
+        # legend entry
+        if len(group_colors) > 1:
+            fig.add_trace(go.Scatter(x=[None], y=[None], mode='markers', marker=dict(size=12, color=color, line=dict(color='black', width=0.8)), name=str(group)))
+
+def draw_haplotype_network(df, n_diff, shares, group_colors, title):
+    """ Minimum spanning network of the haplotypes in df: nodes are pie charts (color groups), numbers on the lines = mutations """
     import networkx as nx
     from scipy.sparse.csgraph import minimum_spanning_tree
-
-    name = st.session_state['table_display_name'].stem
     fontsize = st.session_state['TTT_fontsize']
-    template = st.session_state['TTT_template']
-    showlegend = st.session_state['TTT_showlegend']
-    node_size = st.session_state['phylo_node_size']
-    color_level = st.session_state['phylo_color']
     show_labels = st.session_state['phylo_network_labels']
+    labels = df['TTT_label'].values.tolist()
+
+    # Minimum spanning network: connect all haplotypes with the smallest number of mutations
+    # (identical sequences have 0 differences -> use a tiny value so they are still connected)
+    mst = minimum_spanning_tree(np.where(n_diff == 0, 1e-6, n_diff)).toarray()
+    G = nx.Graph()
+    G.add_nodes_from(range(len(labels)))
+    for i, j in zip(*np.nonzero(mst)):
+        # line length grows with the number of mutations (log scale, so that 1 vs. 30 mutations still fit in one plot)
+        G.add_edge(int(i), int(j), weight=int(round(n_diff[i, j])), length=1 + np.log1p(n_diff[i, j]))
+    pos = nx.kamada_kawai_layout(G, weight='length') if len(labels) > 2 else {0: np.array([-0.5, 0]), 1: np.array([0.5, 0])}
+
+    # Node radius (in plot units): size = reads or number of samples; the largest node gets smaller the more haplotypes are shown
+    if st.session_state['phylo_node_size'] == 'Reads':
+        size_values = df['TTT_reads'].values.astype(float)
+    else:
+        size_values = df['TTT_occurrence'].values.astype(float)
+    coords = np.array([pos[n] for n in range(len(labels))])
+    plot_size = max(np.ptp(coords[:, 0]), np.ptp(coords[:, 1]))
+    max_radius = plot_size * min(0.08, max(0.02, 0.35 / np.sqrt(len(labels))))
+    radius = max_radius * (0.35 + 0.65 * np.sqrt(size_values / size_values.max()))
+
+    fig = go.Figure()
+
+    # 1) Lines (below the nodes) + number of mutations
+    for i, j, data in G.edges(data=True):
+        (x0, y0), (x1, y1) = pos[i], pos[j]
+        fig.add_trace(go.Scatter(x=[x0, x1], y=[y0, y1], mode='lines', line=dict(color='grey', width=1.5), hoverinfo='skip', showlegend=False))
+        fig.add_trace(go.Scatter(x=[(x0 + x1) / 2], y=[(y0 + y1) / 2], mode='text', text=[str(data['weight'])],
+                                 textfont=dict(size=fontsize * 0.7, color='black'), hoverinfo='skip', showlegend=False))
+
+    # 2) Nodes as pie charts with solid colors
+    add_pie_nodes(fig, pos, radius, shares, group_colors)
+
+    # 3) Hover information and labels at the node centers
+    hover = []
+    for n, (index, row) in enumerate(df.iterrows()):
+        groups = ', '.join(f'{g} ({shares.loc[index, g] * 100:.0f}%)' for g in group_colors if shares.loc[index, g] > 0)
+        hover.append(f'{labels[n]}<br>Reads: {int(row["TTT_reads"]):,}<br>Samples: {int(row["TTT_occurrence"])}' + (f'<br>{groups}' if len(group_colors) > 1 else ''))
+    fig.add_trace(go.Scatter(x=[pos[n][0] for n in range(len(labels))], y=[pos[n][1] + (radius[n] if show_labels == 'Show' else 0) for n in range(len(labels))],
+                             mode='text' if show_labels == 'Show' else 'markers', text=labels if show_labels == 'Show' else None,
+                             textposition='top center', marker=dict(size=18, opacity=0), hovertext=hover, hoverinfo='text', showlegend=False))
+
+    fig.update_xaxes(visible=False)
+    fig.update_yaxes(visible=False, scaleanchor='x')
+    fig.update_layout(template=st.session_state['TTT_template'], font_size=fontsize, showlegend=st.session_state['TTT_showlegend'], title=title)
+    TTT_plotly_style(fig, y_axis='keep')
+    edges_df = pd.DataFrame([[labels[i], labels[j], d['weight']] for i, j, d in G.edges(data=True)], columns=['From', 'To', 'Mutations'])
+    return fig, edges_df
+
+def haplotype_network():
+    name = st.session_state['table_display_name'].stem
+    color_by = st.session_state['phylo_color_by'] # 'None', 'Taxon' or 'Metadata'
+    color_level = st.session_state['phylo_color'] # taxonomic level or metadata category
+    split_level = st.session_state['phylo_split'] # 'None' or taxonomic level (one network per taxon)
+    node_size = st.session_state['phylo_node_size']
 
     df = phylo_selection()
+
+    # Coloring by metadata: only samples with a value for this metadata category
+    samples = st.session_state['df_samples']
+    if color_by == 'Metadata':
+        samples = samples_with_metadata(color_level, samples)
+        df['TTT_reads'] = df[samples].sum(axis=1)
+        df['TTT_occurrence'] = (df[samples] != 0).sum(axis=1)
+        df = df[df['TTT_reads'] > 0]
+
     if len(df) < 2:
         st.warning('Please select at least 2 sequences!')
         return
@@ -3884,66 +4577,234 @@ def haplotype_network():
         return
 
     n_diff, p_dist, method, aligned = phylo_distances(df)
-    labels = df['TTT_label'].values.tolist()
+    df = df.reset_index(drop=True)
 
-    # Minimum spanning network: connect all haplotypes with the smallest number of mutations
-    # (identical sequences have 0 differences -> use a tiny value so they are still connected)
-    mst = minimum_spanning_tree(np.where(n_diff == 0, 1e-6, n_diff)).toarray()
-    G = nx.Graph()
-    for i, label in enumerate(labels):
-        G.add_node(i)
-    for i, j in zip(*np.nonzero(mst)):
-        # line length grows with the number of mutations (log scale, so that 1 vs. 30 mutations still fit in one plot)
-        G.add_edge(int(i), int(j), weight=int(round(n_diff[i, j])), length=1 + np.log1p(n_diff[i, j]))
+    # Color groups (the same colors in all networks)
+    shares = haplotype_node_shares(df, color_by, color_level, samples, node_size)
+    colors = get_colors_from_sequence(st.session_state['TTT_colorsequence'], len(shares.columns))
+    group_colors = dict(zip(sorted(shares.columns, key=str), colors)) if color_by != 'None' else {'All': st.session_state['TTT_color1']}
+    shares = shares[list(group_colors.keys())]
+    color_text = f', colors = {color_level}' if color_by != 'None' else ''
 
-    # Layout: edge length ~ number of mutations
-    pos = nx.kamada_kawai_layout(G, weight='length') if len(labels) > 2 else nx.spring_layout(G, seed=1)
-
-    fig = go.Figure()
-
-    # Edges + number of mutations
-    for i, j, data in G.edges(data=True):
-        x0, y0 = pos[i]
-        x1, y1 = pos[j]
-        fig.add_trace(go.Scatter(x=[x0, x1], y=[y0, y1], mode='lines', line=dict(color='grey', width=1.5), hoverinfo='skip', showlegend=False))
-        fig.add_trace(go.Scatter(x=[(x0 + x1) / 2], y=[(y0 + y1) / 2], mode='text', text=[str(data['weight'])],
-                                 textfont=dict(size=fontsize * 0.7, color='black'), hoverinfo='skip', showlegend=False))
-
-    # Nodes: size = reads or number of samples, color = taxonomic level
-    if node_size == 'Reads':
-        size_values = df['TTT_reads'].values.astype(float)
+    # One network for all haplotypes, or one network per taxon (taxa with at least 2 haplotypes)
+    if split_level == 'None':
+        networks = {'all': df.index.tolist()}
     else:
-        size_values = df['TTT_occurrence'].values.astype(float)
-    sizes = 8 + 22 * np.sqrt(size_values / size_values.max())
+        networks = {taxon: rows.tolist() for taxon, rows in df.groupby(df[split_level].replace('', 'Unassigned')).groups.items()}
+        single = [taxon for taxon, rows in networks.items() if len(rows) < 2]
+        networks = {taxon: rows for taxon, rows in networks.items() if len(rows) >= 2}
+        if single != []:
+            st.info(f'Only one haplotype (no network): {", ".join(map(str, single))}')
 
-    groups = df[color_level].replace('', 'Unassigned').values.tolist() if color_level != 'None' else ['All'] * len(df)
-    sorted_groups = sorted(set(groups), key=str)
-    colors = get_colors_from_sequence(st.session_state['TTT_colorsequence'], len(sorted_groups))
-    for c, group in enumerate(sorted_groups):
-        idx = [i for i, g in enumerate(groups) if g == group]
-        fig.add_trace(go.Scatter(
-            x=[pos[i][0] for i in idx], y=[pos[i][1] for i in idx],
-            mode='markers+text' if show_labels == 'Show' else 'markers',
-            text=[labels[i] for i in idx], textposition='top center',
-            hovertext=[f'{labels[i]}<br>Reads: {int(df["TTT_reads"].iloc[i]):,}<br>Samples: {int(df["TTT_occurrence"].iloc[i])}' for i in idx],
-            hoverinfo='text',
-            marker=dict(size=[sizes[i] for i in idx], color=colors[c], line=dict(color='black', width=1)),
-            name=f'{group} ({len(idx)})', showlegend=color_level != 'None'))
+    all_edges = []
+    for taxon, rows in networks.items():
+        title = (f'Haplotype network ({len(rows)} {st.session_state["TTT_hash"]}, numbers on the lines = mutations{color_text}, {method})' if taxon == 'all'
+                 else f'{taxon}: {len(rows)} {st.session_state["TTT_hash"]} (numbers on the lines = mutations{color_text})')
+        fig, edges_df = draw_haplotype_network(df.loc[rows], n_diff[np.ix_(rows, rows)], shares.loc[rows], group_colors, title)
+        st.plotly_chart(fig, config=st.session_state['TTT_config'], key=f'haplotype_network_{taxon}')
+        suffix = f'{name}_haplotype_network' if taxon == 'all' else f'{name}_haplotype_network_{re.sub(r"[^A-Za-z0-9]+", "_", str(taxon))}'
+        export_plot('Phylogeny', suffix, fig, 'plotly')
+        edges_df.insert(0, 'Network', taxon)
+        all_edges.append(edges_df)
 
-    fig.update_xaxes(visible=False)
-    fig.update_yaxes(visible=False, scaleanchor='x')
-    fig.update_layout(template=template, font_size=fontsize, showlegend=showlegend,
-                      title=f'Haplotype network ({len(labels)} {st.session_state["TTT_hash"]}, numbers on the lines = mutations, {method})',
-                      legend_title_text=f'{color_level} ({st.session_state["TTT_hash"]})' if color_level != 'None' else None)
+    # All lines (mutations) of all networks in one table
+    if all_edges != []:
+        export_table('Phylogeny', f'{name}_haplotype_network_edges', pd.concat(all_edges), 'xlsx', False)
+        export_script_values = {'selection_level': st.session_state['phylo_level'], 'selected_taxa': list(st.session_state['phylo_taxa']),
+                                'label_level': st.session_state['phylo_label'], 'id_length': st.session_state['phylo_id_length'], 'alignment': method}
+        export_analysis_script('Phylogeny', f'{name}_haplotype_network', 'haplotype_network', export_script_values)
 
-    TTT_plotly_style(fig, y_axis='keep')
-    st.plotly_chart(fig, config=st.session_state['TTT_config'])
+########################################################################################################################
+# Co-occurrence Network (idea: Dimensions "Concepts network graph")
+# Nodes = taxa, edges = number of samples in which two taxa occur together (edges below the threshold are removed)
 
-    # Export
-    suffix = f'{name}_haplotype_network'
-    export_plot('Phylogeny', suffix, fig, 'plotly')
-    edges_df = pd.DataFrame([[labels[i], labels[j], d['weight']] for i, j, d in G.edges(data=True)], columns=['From', 'To', 'Mutations'])
-    export_table('Phylogeny', f'{suffix}_edges', edges_df, 'xlsx', False)
+def pie_svg(shares, colors):
+    # Pie chart as a small SVG image (data URI) - used as node image in the interactive (pyvis) network
+    import base64
+    parts, start = [], 0.0
+    for share, color in zip(shares, colors):
+        if share <= 0:
+            continue
+        if share >= 0.9999:
+            parts.append(f'<circle cx="0" cy="0" r="1" fill="{color}"/>')
+            break
+        a0, a1 = 2 * np.pi * start, 2 * np.pi * (start + share)
+        large = 1 if share > 0.5 else 0
+        parts.append(f'<path d="M0,0 L{np.cos(a0):.4f},{np.sin(a0):.4f} A1,1 0 {large},1 {np.cos(a1):.4f},{np.sin(a1):.4f} Z" fill="{color}"/>')
+        start += share
+    parts.append('<circle cx="0" cy="0" r="0.985" fill="none" stroke="black" stroke-width="0.03"/>')
+    svg = f'<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="-1 -1 2 2">{"".join(parts)}</svg>'
+    return 'data:image/svg+xml;base64,' + base64.b64encode(svg.encode()).decode()
+
+def cooccurrence_pyvis(G, taxa, labels, hover, size_values, shares, group_colors, title, output_file):
+    # Interactive network (pyvis / vis.js): drag nodes, zoom, click a node to highlight its neighbors
+    from pyvis.network import Network
+    import streamlit.components.v1 as components
+    height = max(700, st.session_state['TTT_height'])
+    net = Network(height=f'{height}px', width='100%', neighborhood_highlight=True, cdn_resources='in_line', bgcolor='#ffffff')
+    net.barnes_hut(gravity=-6000, spring_length=150, spring_strength=0.01, damping=0.3)
+
+    # Nodes: size = rel. reads or haplotypes, color = metadata groups (pie chart); species names in italic
+    species_names = set([i for i in st.session_state['df_taxon_table']['Species'].unique().tolist() + st.session_state['df_taxon_table']['Genus'].unique().tolist()
+                         if re.fullmatch(r'[A-Z][a-z-]+( .+)?', str(i))])
+    sizes = 10 + 30 * np.sqrt(size_values / size_values.max())
+    colors = list(group_colors.values())
+    for n in range(len(taxa)):
+        label = f'<i>{labels[n]}</i>' if labels[n] in species_names else str(labels[n]) # vis.js: html labels
+        font = {'size': st.session_state['TTT_fontsize'], 'multi': 'html', 'face': 'arial'}
+        if len(group_colors) > 1:
+            net.add_node(n, label=label, title=hover[n], shape='image', image=pie_svg(shares.iloc[n].values, colors), size=float(sizes[n]), font=font)
+        else:
+            net.add_node(n, label=label, title=hover[n], shape='dot', size=float(sizes[n]), font=font,
+                         color={'background': colors[0], 'border': 'black'}, borderWidth=1)
+
+    # Edges: width (1-6) ~ number of shared samples
+    weights = [d['weight'] for i, j, d in G.edges(data=True)]
+    w_min, w_max = min(weights), max(weights)
+    for i, j, d in G.edges(data=True):
+        width = 1 + 5 * (d['weight'] - w_min) / (w_max - w_min) if w_max > w_min else 2
+        net.add_edge(i, j, width=width, title=f'{taxa[i]} - {taxa[j]}: {d["weight"]} shared samples', color='#c0c0c0')
+    net.set_edge_smooth('continuous')
+    net.toggle_hide_edges_on_drag(True)
+
+    # Title + legend (pyvis has no legend) at the top of the page
+    legend = ''.join(f'<span style="display:inline-block;width:12px;height:12px;border-radius:6px;border:1px solid black;background:{c};margin:0 4px 0 12px"></span>{g}'
+                     for g, c in group_colors.items()) if len(group_colors) > 1 else ''
+    header = f'<div style="font-family:arial;font-size:{st.session_state["TTT_fontsize"]}px"><b>{title}</b><br>{legend}</div>'
+    html = net.generate_html().replace('<body>', f'<body>{header}', 1)
+    with open(output_file, 'w', encoding='utf-8') as f:
+        f.write(html)
+    components.html(html, height=height + 80)
+    st.caption('Interactive: drag the nodes, zoom with the mouse wheel, click a node to highlight its neighbors.')
+
+def cooccurrence_network():
+    import networkx as nx
+    name = st.session_state['table_display_name'].stem
+    fontsize = st.session_state['TTT_fontsize']
+    df_taxon_table = st.session_state['df_taxon_table'].copy()
+    taxon_level = st.session_state['cooc_level']
+    color_level = st.session_state['cooc_color'] # metadata category or 'None'
+    size_mode = st.session_state['cooc_size'] # 'Rel. Reads' or 'Haplotypes'
+    min_shared = st.session_state['cooc_threshold'] # edge threshold: min. number of shared samples
+    max_taxa = st.session_state['cooc_max_taxa']
+    show_labels = st.session_state['cooc_labels']
+    network_style = st.session_state['cooc_style'] # 'Interactive (pyvis)' or 'Static (PDF)'
+
+    # Samples (samples without a value for the color category are excluded)
+    samples = samples_with_metadata(color_level, st.session_state['df_samples'])
+
+    # Reads, presence and number of haplotypes per taxon
+    df = df_taxon_table[df_taxon_table[taxon_level] != '']
+    reads = df[samples].groupby(df[taxon_level]).sum()
+    reads = reads[reads.sum(axis=1) > 0]
+    haplotypes = (df[samples].sum(axis=1) > 0).groupby(df[taxon_level]).sum()
+    rel_reads = reads.sum(axis=1) / reads.values.sum() * 100
+
+    # Only the most abundant taxa (otherwise the network is not readable)
+    taxa = rel_reads.sort_values(ascending=False).index[:max_taxa].tolist()
+    presence = (reads.loc[taxa] > 0).astype(int) # taxa x samples
+
+    # Edges: number of samples in which both taxa occur
+    shared = presence.values @ presence.values.T
+    G = nx.Graph()
+    G.add_nodes_from(range(len(taxa)))
+    for i in range(len(taxa)):
+        for j in range(i + 1, len(taxa)):
+            if shared[i, j] >= min_shared:
+                G.add_edge(i, j, weight=int(shared[i, j]))
+
+    # Taxa without any edge are removed
+    isolated = [taxa[i] for i in nx.isolates(G)]
+    G.remove_nodes_from(list(nx.isolates(G)))
+    if isolated != []:
+        st.info(f'{len(isolated)} taxa without edges (< {min_shared} shared samples) are not shown.')
+    if G.number_of_edges() == 0:
+        st.warning('No edges left - please lower the edge threshold.')
+        return
+    nodes = list(G.nodes())
+    G = nx.relabel_nodes(G, {old: new for new, old in enumerate(nodes)})
+    taxa = [taxa[i] for i in nodes]
+
+    # Layout: frequently co-occurring taxa are close together
+    pos = nx.spring_layout(G, weight='weight', seed=1, k=1.5 / np.sqrt(len(taxa)))
+
+    # Node size: rel. reads or number of haplotypes
+    size_values = (rel_reads.loc[taxa] if size_mode == 'Rel. Reads' else haplotypes.loc[taxa]).values.astype(float)
+    coords = np.array([pos[n] for n in range(len(taxa))])
+    plot_size = max(np.ptp(coords[:, 0]), np.ptp(coords[:, 1]))
+    max_radius = plot_size * min(0.07, max(0.015, 0.25 / np.sqrt(len(taxa))))
+    radius = max_radius * (0.25 + 0.75 * np.sqrt(size_values / size_values.max()))
+
+    # Node colors: share of the reads per metadata group (pie chart)
+    if color_level == 'None':
+        shares = pd.DataFrame({'All': 1.0}, index=taxa)
+        group_colors = {'All': st.session_state['TTT_color1']}
+    else:
+        sample_groups = pd.Series(metadata_for_samples(st.session_state['df_metadata_table'], samples, color_level), index=samples)
+        shares = reads.loc[taxa].T.groupby(sample_groups).sum().T
+        shares = shares.div(shares.sum(axis=1), axis=0).fillna(0)
+        group_colors = dict(zip(sorted(shares.columns, key=str), get_colors_from_sequence(st.session_state['TTT_colorsequence'], len(shares.columns))))
+        shares = shares[list(group_colors.keys())]
+
+    # Labels (hashes are shortened to 8 characters), hover information and title
+    labels = [str(t)[:8] if taxon_level == 'Hash' else t for t in taxa]
+    hover = [f'{t}<br>Rel. reads: {rel_reads[t]:.2f}%<br>{st.session_state["TTT_hash"]}: {int(haplotypes[t])}<br>Connected taxa: {G.degree(n)}' for n, t in enumerate(taxa)]
+    if color_level != 'None':
+        hover = [h + '<br>' + ', '.join(f'{g}: {shares.iloc[n][g] * 100:.0f}%' for g in group_colors if shares.iloc[n][g] > 0) for n, h in enumerate(hover)]
+    level_name = st.session_state['TTT_hash'] if taxon_level == 'Hash' else st.session_state['tax_level_plurals'].get(taxon_level, taxon_level)
+    title = f'Co-occurrence network ({len(taxa)} {level_name}, edges = ≥ {min_shared} shared samples, size = {size_mode})'
+    suffix = f'{name}_cooccurrence_{taxon_level}_min{min_shared}'
+
+    if network_style == 'Interactive (pyvis)':
+        pyvis_hover = [h.replace('<br>', '\n') for h in hover] # pyvis tooltips are plain text
+        cooccurrence_pyvis(G, taxa, labels if show_labels == 'Show' else [''] * len(taxa), pyvis_hover, size_values, shares, group_colors, title,
+                           analysis_folder('Cooccurrence_network') / f'{suffix}_interactive.html')
+    else:
+        fig = go.Figure()
+
+        # 1) Edges: line width ~ number of shared samples (5 width classes, one trace each)
+        weights = np.array([d['weight'] for i, j, d in G.edges(data=True)])
+        bins = np.linspace(weights.min(), weights.max() + 1e-9, 6)
+        for b in range(5):
+            xs, ys = [], []
+            for i, j, d in G.edges(data=True):
+                if bins[b] <= d['weight'] < bins[b + 1]:
+                    xs += [pos[i][0], pos[j][0], None]
+                    ys += [pos[i][1], pos[j][1], None]
+            if xs != []:
+                fig.add_trace(go.Scatter(x=xs, y=ys, mode='lines', line=dict(color='grey', width=0.5 + b), opacity=0.6, hoverinfo='skip', showlegend=False))
+
+        # 2) Nodes (pie charts with solid colors)
+        add_pie_nodes(fig, pos, radius, shares, group_colors)
+
+        # 3) Labels and hover information
+        fig.add_trace(go.Scatter(x=[pos[n][0] for n in range(len(taxa))], y=[pos[n][1] + (radius[n] if show_labels == 'Show' else 0) for n in range(len(taxa))],
+                                 mode='text' if show_labels == 'Show' else 'markers', text=labels if show_labels == 'Show' else None, textposition='top center',
+                                 textfont=dict(size=fontsize * 0.8), marker=dict(size=18, opacity=0), hovertext=hover, hoverinfo='text', showlegend=False))
+
+        fig.update_xaxes(visible=False)
+        fig.update_yaxes(visible=False, scaleanchor='x')
+        fig.update_layout(template=st.session_state['TTT_template'], font_size=fontsize, showlegend=st.session_state['TTT_showlegend'],
+                          title=title,
+                          height=max(700, st.session_state['TTT_height']))
+        TTT_plotly_style(fig, y_axis='keep')
+        st.plotly_chart(fig, config=st.session_state['TTT_config'])
+
+        export_plot('Cooccurrence_network', suffix, fig, 'plotly')
+
+    # Export: edges and nodes
+    edges_df = pd.DataFrame([[taxa[i], taxa[j], d['weight']] for i, j, d in G.edges(data=True)], columns=['Taxon 1', 'Taxon 2', 'Shared samples'])
+    nodes_df = pd.DataFrame({'Taxon': taxa, 'Rel. reads (%)': rel_reads.loc[taxa].values, st.session_state['TTT_hash']: haplotypes.loc[taxa].values,
+                             'Connected taxa': [G.degree(n) for n in range(len(taxa))]})
+    if color_level != 'None':
+        nodes_df = pd.concat([nodes_df, (shares * 100).round(2).add_suffix(' (% reads)').reset_index(drop=True)], axis=1)
+    output_file = analysis_folder('Cooccurrence_network') / f'{suffix}.xlsx'
+    with pd.ExcelWriter(output_file, engine='xlsxwriter') as writer:
+        nodes_df.to_excel(writer, sheet_name='Nodes', index=False)
+        edges_df.sort_values('Shared samples', ascending=False).to_excel(writer, sheet_name='Edges', index=False)
+    st.success(f'{len(taxa)} taxa and {len(edges_df)} edges saved as "Cooccurrence_network/{output_file.name}".')
+    export_script_values = {'taxon_level': taxon_level, 'max_taxa': max_taxa, 'min_shared': min_shared, 'color_level': color_level}
+    export_analysis_script('Cooccurrence_network', suffix, 'cooccurrence_network', export_script_values)
 
 ########################################################################################################################
 # Time Series
@@ -4081,7 +4942,180 @@ def time_series_richness():
     TTT_plotly_style(fig, f'{fig_taxon} richness over time')
     st.plotly_chart(fig, config=st.session_state['TTT_config'])
     export_plot("Time_series", f"{name}_{fig_taxon}", fig, "plotly")
+    export_script_values = {'taxon_level': st.session_state['ts_taxon'], 'sample_level': fig_level, 'confidence_interval': fig_confidence_interval, 'bootstraps': fig_bootstraps}
+    export_analysis_script("Time_series", f"{name}_{fig_taxon}", 'richness_over_time', export_script_values)
     export_table("Time_series", f"{name}_{fig_taxon}", df, "xlsx")
+
+########################################################################################################################
+# Time Series Plot: one value per sample (richness, Shannon, reads of selected taxa or a metadata column),
+# x-axis = time (metadata, e.g. Year), color = sample group (metadata, e.g. Site), shown as lines, scatter, box, violin or bar
+
+def ts_sample_values(samples):
+    """ One value per sample (pd.Series, index = samples) """
+    df_taxon_table = st.session_state['df_taxon_table']
+    measure = st.session_state['tsp_measure']
+    level = st.session_state.get('tsp_taxon', 'Species')
+
+    if measure == 'Metadata column':
+        df_metadata_table = st.session_state['df_metadata_table'].set_index('Samples')
+        return pd.to_numeric(df_metadata_table.loc[samples, st.session_state['tsp_metadata_value']], errors='coerce')
+
+    # Reads per taxon (rows) and sample (columns)
+    df = df_taxon_table[df_taxon_table[level] != '']
+    reads = df[samples].groupby(df[level]).sum()
+
+    if measure == 'Richness':
+        return (reads > 0).sum()
+    if measure == 'Shannon diversity':
+        shares = reads / reads.sum().replace(0, np.nan)
+        return -(shares * np.log(shares.where(shares > 0))).sum().fillna(0)
+
+    # Selected taxa (summed)
+    selected = reads.loc[[i for i in st.session_state['tsp_selected_taxa'] if i in reads.index]]
+    if measure == 'Rel. reads of selected taxa (%)':
+        total_reads = df_taxon_table[samples].sum().replace(0, np.nan)
+        return (selected.sum() / total_reads * 100).fillna(0)
+    if measure == 'Reads of selected taxa':
+        return selected.sum()
+    # ESVs of the selected taxa
+    selected_esvs = df_taxon_table[df_taxon_table[level].isin(st.session_state['tsp_selected_taxa'])]
+    return (selected_esvs[samples] > 0).sum()
+
+def time_series_plot():
+    fontsize = st.session_state['TTT_fontsize']
+    scattersize = st.session_state['TTT_scattersize']
+    linewidth = st.session_state['TTT_linewidth']
+    name = st.session_state['table_display_name'].stem
+    df_metadata_table = st.session_state['df_metadata_table']
+    x_col = st.session_state['tsp_x']
+    group_col = st.session_state['tsp_group']
+    x_order = st.session_state['tsp_order']
+    display = st.session_state['tsp_display']
+    error = st.session_state['tsp_error']
+    show_points = st.session_state['tsp_points']
+    measure = st.session_state['tsp_measure']
+
+    if measure in ['Rel. reads of selected taxa (%)', 'Reads of selected taxa', f'{TTT_hash} of selected taxa'] and st.session_state['tsp_selected_taxa'] == []:
+        st.warning('Please select at least one taxon!')
+        return
+
+    # Samples with a time point and a group (samples without a value are excluded)
+    samples = samples_with_metadata(group_col, samples_with_metadata(x_col, st.session_state['df_samples']))
+    meta = df_metadata_table.set_index('Samples').loc[samples]
+    df = pd.DataFrame({'Sample': samples,
+                       'Time': meta[x_col].values,
+                       'Group': meta[group_col].values if group_col != 'None' else 'All samples',
+                       'Value': ts_sample_values(samples).values})
+    df = df.dropna(subset=['Value'])
+    if df.empty:
+        st.warning('No values to plot!')
+        return
+    # Whole numbers without decimals (e.g. Year 2019.0 -> 2019, Excel reads columns with empty cells as decimals)
+    df['Time'] = [int(i) if isinstance(i, float) and i.is_integer() else i for i in df['Time']]
+    df['Group'] = [int(i) if isinstance(i, float) and i.is_integer() else i for i in df['Group']]
+
+    # Order of the x-axis
+    if x_order == 'Months (Jan-Dec)':
+        months = parse_month_column(df['Time'])
+        if months is None:
+            st.error(f'The column "{x_col}" does not contain months (names, abbreviations or numbers 1-12).')
+            return
+        df['Time'] = months.values
+        x_labels = [i for i in MONTH_ORDER if i in df['Time'].values]
+    elif x_order == 'Alphabetical / numerical':
+        x_labels = sorted(df['Time'].unique(), key=lambda i: (0, float(i), '') if pd.notna(pd.to_numeric(i, errors='coerce')) else (1, 0, str(i)))
+    else:
+        x_labels = list(dict.fromkeys(df['Time'])) # order of the Metadata Table
+    df['Time'] = df['Time'].astype(str)
+    x_labels = [str(i) for i in x_labels]
+
+    # Mean, SD and SE per group and time point
+    summary = df.groupby(['Group', 'Time'], sort=False)['Value'].agg(['mean', 'std', 'count', 'median']).reset_index()
+    summary['std'] = summary['std'].fillna(0)
+    summary['se'] = summary['std'] / np.sqrt(summary['count'])
+    error_col = {'Standard deviation': 'std', 'Standard error': 'se'}.get(error)
+
+    groups = list(dict.fromkeys(df['Group']))
+    if group_col != 'None':
+        groups = sorted(groups, key=lambda i: (0, float(i), '') if pd.notna(pd.to_numeric(i, errors='coerce')) else (1, 0, str(i)))
+    colors = get_colors_from_sequence(st.session_state['TTT_colorsequence'], len(groups))
+
+    fig = go.Figure()
+    for group, color in zip(groups, colors):
+        values = df[df['Group'] == group]
+        means = summary[summary['Group'] == group].set_index('Time').reindex([i for i in x_labels if i in values['Time'].values])
+        error_y = dict(type='data', array=means[error_col].values, visible=True) if error_col else None
+        name_group = str(group)
+
+        if display == 'Lines + mean':
+            fig.add_trace(go.Scatter(x=means.index, y=means['mean'], error_y=error_y, mode='lines+markers', name=name_group, legendgroup=name_group,
+                                     line=dict(color=color, width=linewidth), marker=dict(size=scattersize, color=color)))
+        elif display == 'Scatter (all samples)':
+            fig.add_trace(go.Scatter(x=values['Time'], y=values['Value'], mode='markers', name=name_group, legendgroup=name_group, text=values['Sample'],
+                                     marker=dict(size=scattersize, color=color, line=dict(color='black', width=0.5))))
+        elif display == 'Box':
+            fig.add_trace(go.Box(x=values['Time'], y=values['Value'], name=name_group, legendgroup=name_group, marker_color=color, text=values['Sample'],
+                                 boxpoints='all' if show_points else 'outliers', pointpos=0, jitter=0.3))
+        elif display == 'Violin':
+            fig.add_trace(go.Violin(x=values['Time'], y=values['Value'], name=name_group, legendgroup=name_group, line_color=color, text=values['Sample'],
+                                    points='all' if show_points else False, pointpos=0, jitter=0.3, box_visible=True))
+        else: # Bar (mean)
+            fig.add_trace(go.Bar(x=means.index, y=means['mean'], error_y=error_y, name=name_group, legendgroup=name_group, marker_color=color))
+
+        # Single samples on top of lines/bars
+        if show_points and display in ['Lines + mean', 'Bar (mean)']:
+            fig.add_trace(go.Scatter(x=values['Time'], y=values['Value'], mode='markers', name=name_group, legendgroup=name_group, showlegend=False,
+                                     text=values['Sample'], marker=dict(size=scattersize * 0.6, color=color, opacity=0.6, line=dict(color='black', width=0.5))))
+
+    # Trend per group: Spearman correlation between time and value (only if the time points are numbers or months)
+    time_rank = {label: i for i, label in enumerate(x_labels)}
+    numeric_time = x_order == 'Months (Jan-Dec)' or pd.to_numeric(pd.Series(x_labels), errors='coerce').notna().all()
+    trends = []
+    if numeric_time:
+        for group in groups:
+            values = df[df['Group'] == group]
+            if values['Time'].nunique() >= 3:
+                rho, p = stats.spearmanr(values['Time'].map(time_rank), values['Value'])
+                if not np.isnan(rho):
+                    rho, p = convert_r_p(rho, p)
+                    trends.append([group, values['Time'].nunique(), len(values), rho, p])
+
+    # Layout
+    if measure == 'Metadata column':
+        y_title = st.session_state['tsp_metadata_value']
+    elif measure == 'Richness':
+        y_title = f'{st.session_state["TTT_hash"] if st.session_state["tsp_taxon"] == "Hash" else st.session_state["tsp_taxon"]} richness'
+    else:
+        y_title = measure
+    if measure in ['Rel. reads of selected taxa (%)', 'Reads of selected taxa', f'{TTT_hash} of selected taxa']:
+        y_title = y_title.replace('selected taxa', ', '.join(st.session_state['tsp_selected_taxa'][:3]) + (' ...' if len(st.session_state['tsp_selected_taxa']) > 3 else ''))
+    fig.update_xaxes(title_text=x_col, type='category', categoryorder='array', categoryarray=x_labels)
+    fig.update_yaxes(title_text=y_title)
+    fig.update_layout(template=st.session_state['TTT_template'], font_size=fontsize, showlegend=st.session_state['TTT_showlegend'] and group_col != 'None',
+                      legend_title_text=group_col if group_col != 'None' else None,
+                      boxmode='group', violinmode='group', barmode='group')
+    title = st.session_state['tsp_title'] if st.session_state['tsp_title'] != '' else f'{y_title} per {x_col}' + (f' and {group_col}' if group_col != 'None' else '')
+    TTT_plotly_style(fig, title, y_axis='percent' if measure == 'Rel. reads of selected taxa (%)' else 'zero')
+    st.plotly_chart(fig, config=st.session_state['TTT_config'])
+
+    if trends != []:
+        st.write(f'Trend over {x_col} (Spearman correlation, all samples):')
+        st.dataframe(pd.DataFrame(trends, columns=['Group', 'Time points', 'Samples', 'rho', 'p']).astype(str), hide_index=True)
+
+    # Export: plot and table (values per sample + mean/SD/SE per group and time point)
+    suffix = f'{name}_{re.sub(r"[^A-Za-z0-9]+", "_", y_title)}_{x_col}' + (f'_{group_col}' if group_col != 'None' else '')
+    suffix = suffix[:150]
+    export_plot('Time_series', suffix, fig, 'plotly')
+    export_script_values = {'time_column': x_col, 'group_column': group_col, 'measure': measure, 'taxon_level': st.session_state.get('tsp_taxon', 'Species'),
+                            'selected_taxa': list(st.session_state.get('tsp_selected_taxa', [])), 'metadata_value_column': st.session_state.get('tsp_metadata_value', ''),
+                            'display_mode': display}
+    export_analysis_script('Time_series', suffix, 'time_series_plot', export_script_values)
+    output_file = analysis_folder('Time_series') / f'{suffix}.xlsx'
+    with pd.ExcelWriter(output_file, engine='xlsxwriter') as writer:
+        df.rename(columns={'Time': x_col, 'Group': group_col if group_col != 'None' else 'Group', 'Value': y_title[:31]}).to_excel(writer, sheet_name='Samples', index=False)
+        summary.rename(columns={'mean': 'Mean', 'std': 'SD', 'se': 'SE', 'count': 'Samples', 'median': 'Median'}).to_excel(writer, sheet_name='Summary', index=False)
+        if trends != []:
+            pd.DataFrame(trends, columns=['Group', 'Time points', 'Samples', 'rho', 'p']).to_excel(writer, sheet_name='Trend', index=False)
 
 ########################################################################################################################
 # Animated Timeline
@@ -4124,8 +5158,9 @@ def timeline_values():
     x_order = st.session_state['tl_order']
     tl_mode = st.session_state['tl_mode'] # 'Richness' or 'Selected taxa'
 
-    # Only samples with a time point
-    df_metadata_table = df_metadata_table[df_metadata_table[x_col] != '']
+    # Only samples with a time point (and a line group)
+    keep = samples_with_metadata(line_col, samples_with_metadata(x_col, st.session_state['df_samples']))
+    df_metadata_table = df_metadata_table[df_metadata_table['Samples'].isin(keep)]
 
     # Order of the x-axis
     months = parse_month_column(df_metadata_table[x_col])
@@ -4391,17 +5426,23 @@ def timeline_plot():
     st.plotly_chart(fig, config=st.session_state['TTT_config'])
     export_plot("Time_series", suffix, fig, "plotly")
     export_table("Time_series", suffix, res, "xlsx", True)
+    selected_mode = st.session_state['tl_mode'] == 'Selected taxa'
+    export_script_values = {'time_column': x_col, 'time_order': st.session_state['tl_order'], 'mode': st.session_state['tl_mode'], 'calculation': st.session_state['tl_calc'],
+                            'taxon_level': st.session_state['tl_taxa_level'] if selected_mode else fig_taxon,
+                            'line_column': 'None' if selected_mode else line_col,
+                            'selected_taxa': list(st.session_state.get('tl_selected_taxa', [])) if selected_mode else [],
+                            'measure': st.session_state.get('tl_taxa_measure', '') if selected_mode else ''}
+    export_analysis_script("Time_series", suffix, 'timeline', export_script_values)
 
     # Animated video
     if tl_output == 'Plot + animated video':
         active_project_path = st.session_state['active_project_path']
-        os.makedirs(active_project_path / "Time_series", exist_ok=True)
         if tl_format == '.mp4':
             import matplotlib.animation as animation
             if not animation.writers.is_available('ffmpeg'):
                 st.warning('ffmpeg was not found, so the video is saved as .gif instead. For .mp4 install ffmpeg: conda install -c conda-forge ffmpeg')
                 tl_format = '.gif'
-        output_path = active_project_path / "Time_series" / f'{suffix}{tl_format}'
+        output_path = analysis_folder("Time_series") / f'{suffix}{tl_format}'
         with st.spinner('Rendering the video...'):
             output_path = animated_timeline(res, output_path, title, y_label,
                                             seconds=st.session_state['tl_seconds'], hold_seconds=st.session_state['tl_hold'], fps=st.session_state['tl_fps'])
@@ -4793,6 +5834,7 @@ def gbif_validation():
     suffix = 'gbif_synonyms' if synonyms_only else 'gbif'
     output_file = export_taxon_table(table_display_name, df, df_metadata_table, suffix, st.session_state['TTT_tableformat'])
     new_table_message(output_file, f'GBIF validation finished ({sum(synonym_mask)} synonyms replaced).')
+    export_processing_script(output_file, 'gbif_validation', {'region': None if synonyms_only else region, 'similarity_threshold': similarity_threshold, 'use_flag_7': flag_7})
 
 def gbif_traits():
     """ Adds GBIF species data as traits: accepted name, species key, habitat, IUCN Red List category, GBIF link """
@@ -4843,6 +5885,7 @@ def gbif_traits():
     st.session_state['df_traits_table'] = df_taxon_table.columns.tolist()[species_loc+1:df_taxon_table.columns.tolist().index('Seq')]
     n_synonyms = len([i for i in all_species if accepted_name_dict.get(i, i) != i])
     st.success(f'GBIF data was added for {len([i for i in all_species if gbif_key_dict.get(i, "") != ""])} of {len(all_species)} species ({n_synonyms} synonyms - see "GBIF accepted name").')
+    export_processing_script(f'{table_display_name.stem}_GBIF_traits', 'gbif_traits', {'add_habitat': add_habitat, 'add_iucn': add_iucn})
 
 def gbif_upload_conversion():
     df_taxon_table = st.session_state['df_taxon_table'].copy()
@@ -4889,9 +5932,7 @@ def gbif_upload_conversion():
                                 ], columns=['term', 'value'])
 
     active_project_path = st.session_state['active_project_path']
-    folder_name = 'GBIF'
-    os.makedirs(active_project_path / folder_name, exist_ok=True)
-    export_file = active_project_path / folder_name / f"GBIF_Upload_{table_display_name.name}"
+    export_file = analysis_folder('GBIF') / f"GBIF_Upload_{table_display_name.name}"
     with pd.ExcelWriter(export_file, engine="xlsxwriter") as writer:
         OTU_table.to_excel(writer, sheet_name='OTU_table', index=True)
         taxonomy_table.to_excel(writer, sheet_name='Taxonomy', index=False)
@@ -4899,6 +5940,10 @@ def gbif_upload_conversion():
         study_table.to_excel(writer, sheet_name='Study', index=False)
 
     st.success('GBIF Upload Table was created!')
+    export_script_values = {'date_column': gbif_date_col, 'latitude_column': gbif_lat_col, 'longitude_column': gbif_lon_col, 'target_gene': gbif_target_gene,
+                            'forward_primer_name': gbif_fwd_primer_name, 'forward_primer': gbif_fwd_primer_seq,
+                            'reverse_primer_name': gbif_rvs_primer_name, 'reverse_primer': gbif_rvs_primer_seq}
+    export_analysis_script('GBIF', f'GBIF_Upload_{table_display_name.stem}', 'gbif_upload', export_script_values)
     open_file(export_file)
 
 def gbif_occurrence_download():
@@ -4991,6 +6036,9 @@ def convert_gbif_to_TTT(gbif_df, gbif_table_name, sample_def):
         taxon_table_df.to_excel(writer, sheet_name='Taxon Table', index=False)
         metadata_df.to_excel(writer, sheet_name='Metadata Table', index=False)
     st.success(f'Converted GBIF occurrences to "{output_xlsx.name}".')
+    # the GBIF file was uploaded: only its file name is known (please adjust the path in the script)
+    gbif_file_name = st.session_state['GBIF_csv'].name if st.session_state.get('GBIF_csv') is not None else 'occurrence.csv'
+    export_analysis_script('GBIF', output_xlsx.stem, 'gbif_conversion', {'gbif_file': gbif_file_name, 'sample_definition': sample_def, 'output_file': str(output_xlsx.resolve())})
 
 ########################################################################################################################
 # Map Modules
@@ -5020,7 +6068,8 @@ def sample_map():
     df_samples = st.session_state['df_samples']
     table_display_name = st.session_state['table_display_name']
 
-    # Colors
+    # Colors (samples without a value for the color group are excluded)
+    df_metadata_table = df_metadata_table[df_metadata_table['Samples'].isin(samples_with_metadata(map_groups, df_samples))]
     groups = df_metadata_table[map_groups].unique()
     n_groups = len(groups)
     colors = []
@@ -5111,6 +6160,8 @@ def sample_map():
 
     if map_save == 'Yes':
         export_plot("Maps", f"{name}_map", fig, "plotly")
+        export_script_values = {'radius_km': sample_radius, 'color_level': map_groups, 'map_style': map_style, 'zoom': map_zoom}
+        export_analysis_script("Maps", f"{name}_map", 'sample_map', export_script_values)
 
 def gbif_occurrence_validation():
 
@@ -5125,7 +6176,7 @@ def gbif_occurrence_validation():
     active_project_path = st.session_state['active_project_path']
     folder_name = 'Maps'
     suffix = f"{name}_gbif_{sample_radius}km"
-    file_xlsx = active_project_path / folder_name / f'{suffix}.xlsx'
+    file_xlsx = analysis_folder(folder_name) / f'{suffix}.xlsx'
 
     if file_xlsx.exists():
         st.info('Occurrence Analysis was already conducted: Please delete the output file to rerun the analysis!')
@@ -5191,6 +6242,7 @@ def gbif_occurrence_validation():
     # Export Table
     export_table("Maps", suffix, combined_long, "xlsx", False)
     st.success(f'GBIF occurrence validation finished and saved to "Maps/{suffix}.xlsx".')
+    export_analysis_script('Maps', suffix, 'gbif_occurrence_check', {'radius_km': sample_radius})
 
 def taxon_distribution_map():
     df_taxon_table = st.session_state['df_taxon_table'].copy()
@@ -5299,6 +6351,8 @@ def taxon_distribution_map():
 
     if distmap_save == 'Yes':
         export_plot("Maps", f"{name}_{distmap_taxon}_{distmap_measure}_distmap", fig, "plotly")
+        export_script_values = {'taxon_level': distmap_level, 'taxon': distmap_taxon, 'measure': distmap_measure, 'map_style': map_style, 'zoom': map_zoom}
+        export_analysis_script("Maps", f"{name}_{distmap_taxon}_{distmap_measure}_distmap", 'distribution_map', export_script_values)
 
 ########################################################################################################################
 # PICRUSt2 (predicted functions of bacteria and archaea from 16S rRNA sequences)
@@ -5382,7 +6436,7 @@ def picrust2_traits():
         return
 
     # Output folder (PICRUSt2 needs an empty/new output folder)
-    output_folder = st.session_state['active_project_path'] / 'PICRUSt2' / name
+    output_folder = analysis_folder('PICRUSt2') / 'picrust2_output' # the other files are saved one folder above
     if output_folder.exists():
         import shutil
         shutil.rmtree(output_folder)
@@ -5459,6 +6513,7 @@ def picrust2_traits():
 
     # Summary
     st.success('PICRUSt2 finished!')
+    export_analysis_script('PICRUSt2', f'{name}_picrust2', 'picrust2', {'threads': threads, 'conda_env': env_name})
     if marker_file.exists():
         n_excluded = (df_taxon_table['PICRUSt2 NSTI'] == '').sum()
         st.info(f'The traits "PICRUSt2 16S copies" and "PICRUSt2 NSTI" were added to the active table. '
@@ -5572,6 +6627,7 @@ def convert_to_perlodes():
         suffix = f'{table_display_name.stem}_Haplotyes'
     export_table("Perlodes", suffix, perlodes_input_df, "xlsx", False)
     st.success(f'Wrote Perlodes input file.')
+    export_analysis_script('Perlodes', suffix, 'perlodes', {'measure': perlodes_measure})
 
 ## Perlodes results -> Metadata Table
 # Metrics of the Perlodes export (sheet "Metrics", column "Metric-Bezeichnung") that are added to the Metadata Table by default
@@ -5756,6 +6812,7 @@ def calculate_diathor_index():
         st.error(f'Diathor failed - see the log above and "{log_txt.name}".')
         return
     st.success(f'Finished Diathor calculations.')
+    export_analysis_script('Diathor', table_name, 'diathor', {'measure': diathor_measure, 'r_script': str(script_path)})
 
 def calculate_efi_index():
 
@@ -5874,9 +6931,8 @@ def calculate_efi_index():
     ## Calculate EFI
     st.info('EFI output progress is printed to the terminal.')
     active_project_path = st.session_state['active_project_path']
-    os.makedirs(active_project_path / "EFI", exist_ok=True)
-    efi_results_xlsx = active_project_path / "EFI" / f"{name}_{table_name}_results.xlsx"
-    efi_log = active_project_path / "EFI" / f"{name}_{table_name}.log"
+    efi_results_xlsx = analysis_folder("EFI") / f"{name}_{table_name}_results.xlsx"
+    efi_log = analysis_folder("EFI") / f"{name}_{table_name}.log"
     script_path = path_to_ttt / 'Rscripts' / 'EFI.R'
     efi_directory = path_to_ttt / 'Rscripts'
     if find_program(['Rscript']) is None:
@@ -5887,6 +6943,7 @@ def calculate_efi_index():
         st.error(f'EFI calculation failed - see the log above and "{efi_log.name}".')
         return
     st.success(f'Finished EFI calculations!')
+    export_analysis_script('EFI', f'{name}_{table_name}', 'efi', {'measure': efi_measure, 'r_folder': str(efi_directory), 'efi_dummy_file': str(efi_table)})
 
 ########################################################################################################################
 # side bar
@@ -5988,7 +7045,8 @@ default_settings = {
     'TTT_colorsequence': 'Light24',
     'TTT_colorscale': 'viridis',
     'TTT_xgrid': True,
-    'TTT_ygrid': True
+    'TTT_ygrid': True,
+    'TTT_export_scripts': False
 }
 
 if 'TTT_settings_loaded' not in st.session_state:
@@ -6151,7 +7209,7 @@ with st.sidebar:
     valid_path = st.session_state['TTT_input_path_to_projects'] != '' and TTT_input_path_to_projects.exists()
 
     with st.expander('📂 Working directory', expanded=not path_to_projects.exists()):
-        new_path = st.text_input('Path to your APSCALE projects folder:', value=st.session_state['TTT_input_path_to_projects'], key='w_TTT_input_path_to_projects')
+        new_path = st.text_input('Path to your TTT projects folder:', value=st.session_state['TTT_input_path_to_projects'], key='w_TTT_input_path_to_projects')
         if new_path != st.session_state['TTT_input_path_to_projects']:
             st.session_state['TTT_input_path_to_projects'] = new_path
             st.rerun()
@@ -6266,7 +7324,10 @@ def metadata_comparison():
     # Samples with values in all selected columns
     columns = [i for i in [x_col, y_col, z_col] if i != 'None']
     df = df_metadata_table[list(dict.fromkeys(['Samples'] + columns))].copy()
-    df = df[(df[columns].astype(str) != '').all(axis=1) & df[columns].notna().all(axis=1)]
+    keep = df['Samples'].values.tolist()
+    for column in columns: # samples without a value are excluded
+        keep = samples_with_metadata(column, keep)
+    df = df[df['Samples'].isin(keep)]
     if len(df) < 3:
         st.warning('Less than 3 samples have values in all selected columns!')
         return
@@ -6329,6 +7390,88 @@ def metadata_comparison():
     # Export
     suffix = f'{name}_metadata_' + '_'.join([re.sub(r'[^A-Za-z0-9]+', '-', i) for i in columns])[:120]
     export_plot('Metadata_comparison', suffix, fig, 'plotly')
+    export_script_values = {'x_column': x_col, 'y_column': y_col, 'z_column': z_col, 'display_mode': display_mode}
+    export_analysis_script('Metadata_comparison', suffix, 'metadata_comparison', export_script_values)
+
+########################################################################################################################
+# Table Comparison: compare the active table with 1-2 other Taxon Tables (basic information + Venn diagram)
+
+def table_summary(df_taxon_table, taxa_levels):
+    # basic information of one Taxon Table (only ESVs with reads)
+    seq_loc = df_taxon_table.columns.tolist().index('Seq')
+    samples = df_taxon_table.columns.tolist()[seq_loc+1:]
+    reads = df_taxon_table[samples].apply(pd.to_numeric, errors='coerce').fillna(0).sum(axis=1)
+    df = df_taxon_table[reads > 0]
+    summary = {'Samples': len(samples), st.session_state['TTT_hash']: len(df), 'Reads': int(reads.sum())}
+    for level in taxa_levels:
+        if level in df.columns:
+            summary[level] = len([i for i in df[level].unique() if i != ''])
+    return summary, df, samples
+
+def table_comparison():
+    taxon_level = st.session_state['tablecomp_level']
+    venn_weighted = st.session_state['tablecomp_weighted']
+    tables_folder = st.session_state['active_project_path'] / 'TaXon_tables'
+    other_tables = st.session_state['tablecomp_tables']
+    taxa_levels = [i for i in st.session_state['taxa_cols'] if i != 'Hash']
+
+    if len(other_tables) not in [1, 2]:
+        st.warning('Please select 1 or 2 tables to compare with the active table.')
+        return
+
+    # Collect the information of all tables
+    names = [st.session_state['table_display_name'].stem] + [Path(i).stem for i in other_tables]
+    tables = {names[0]: st.session_state['df_taxon_table']}
+    for file in other_tables:
+        path = tables_folder / file
+        tables[Path(file).stem], metadata = read_taxon_table(str(path), path.stat().st_mtime)
+
+    summaries, taxa, samples = {}, {}, {}
+    for name, df_taxon_table in tables.items():
+        summaries[name], df, samples[name] = table_summary(df_taxon_table, taxa_levels)
+        taxa[name] = set([i for i in df[taxon_level].unique() if i != '']) if taxon_level in df.columns else set()
+    summary_df = pd.DataFrame(summaries)
+    summary_df.loc['Samples shared with the active table'] = [len(set(samples[n]) & set(samples[names[0]])) for n in names]
+    level_name = st.session_state['TTT_hash'][:-1] if taxon_level == 'Hash' else taxon_level
+    plural = st.session_state['TTT_hash'] if taxon_level == 'Hash' else st.session_state['tax_level_plurals'].get(taxon_level, taxon_level)
+    summary_df.loc[f'{plural} shared with the active table'] = [len(taxa[n] & taxa[names[0]]) for n in names]
+
+    st.write('Table 1: Basic information')
+    st.dataframe(summary_df.astype(str), width='stretch')
+
+    # Venn diagram (labels: A, B, C - the full names are shown below)
+    labels = ['A', 'B', 'C'][:len(names)]
+    fig = plt.figure()
+    colors = (st.session_state['TTT_color1'], st.session_state['TTT_color2'], st.session_state['TTT_color3'])
+    sets = [taxa[n] for n in names]
+    if len(names) == 2:
+        venn_function = venn2 if venn_weighted == 'Weighted' else venn2_unweighted
+        v = venn_function(subsets=sets, set_labels=labels, set_colors=colors[:2], alpha=0.6)
+    else:
+        venn_function = venn3 if venn_weighted == 'Weighted' else venn3_unweighted
+        v = venn_function(subsets=sets, set_labels=labels, set_colors=colors, alpha=0.6)
+    for text in list(v.subset_labels) + list(v.set_labels):
+        if text:
+            text.set_fontsize(st.session_state['TTT_fontsize'])
+    plt.title(f'{level_name} Overlap', fontsize=st.session_state['TTT_fontsize'], fontweight='bold')
+    st.pyplot(fig)
+    st.write('  \n'.join([f'**{l}:** {n}' for l, n in zip(labels, names)]))
+
+    # Export: plot, basic information and the list of taxa (which table contains which taxon)
+    suffix = f'{names[0]}_vs_' + '_vs_'.join(names[1:])
+    export_plot('Table_comparison', f'{suffix}_{level_name}'[:150], fig, 'matplot')
+    plt.close(fig)
+    all_taxa = sorted(set().union(*sets), key=str)
+    taxa_df = pd.DataFrame({level_name: all_taxa})
+    for n in names:
+        taxa_df[n] = ['Yes' if i in taxa[n] else 'No' for i in all_taxa]
+    output_file = analysis_folder('Table_comparison') / f'{suffix}_{level_name}'[:150]
+    with pd.ExcelWriter(output_file.with_suffix('.xlsx'), engine='xlsxwriter') as writer:
+        summary_df.to_excel(writer, sheet_name='Basic information')
+        taxa_df.to_excel(writer, sheet_name=f'{level_name}'[:31], index=False)
+    st.success(f'Saved the comparison as "Table_comparison/{output_file.name}.xlsx".')
+    export_script_values = {'other_table_files': [str((tables_folder / i).resolve()) for i in other_tables], 'taxon_level': taxon_level}
+    export_analysis_script('Table_comparison', f'{suffix}_{level_name}'[:150], 'table_comparison', export_script_values)
 
 ########################################################################################################################
 # general useful variables (for all pages)
@@ -6451,6 +7594,12 @@ def page_settings():
             st.session_state['TTT_xgrid'] = st.checkbox('Show x-axis grid', value=st.session_state['TTT_xgrid'], key='w_TTT_xgrid')
         with col2:
             st.session_state['TTT_ygrid'] = st.checkbox('Show y-axis grid', value=st.session_state['TTT_ygrid'], key='w_TTT_ygrid')
+
+        st.write(""" ### Python Scripts """)
+        st.session_state['TTT_export_scripts'] = st.checkbox('Export Python scripts', value=st.session_state['TTT_export_scripts'], key='w_TTT_export_scripts',
+                                                             help='Saves a commented, stand-alone Python script next to the results of an analysis. '
+                                                                  'It repeats the analysis with the same settings and shows what TTT does in the background. '
+                                                                  'Available for all analyses and tools. Scripts of tools that create a new Taxon Table are saved in the folder "Table_processing".')
 
         st.write(""" ### Colors """)
         col1, col2, col3 = st.columns(3)
@@ -6797,7 +7946,7 @@ def page_table_conversion():
     if not table_loaded():
         return
 
-    tab1, tab2, tab4, tab5, tab6, tab7 = st.tabs(['Simplify', 'Combine Tables', 'Sort Samples', 'Rename Samples', 'Export FASTA', 'ORF Check'])
+    tab1, tab2, tab4, tab5, tab6, tab7, tab8 = st.tabs(['Simplify', 'Combine Tables', 'Sort Samples', 'Rename Samples', 'Export FASTA', 'ORF Check', 'NUMT Filter'])
 
     with tab1:
         st.write('### Simplify Taxon Table')
@@ -6859,6 +8008,31 @@ def page_table_conversion():
             st.info('Two columns are added to the active table: "ORFs" (number of reading frames without stop codon, 0-3) and "ORF found" (Yes/No).')
         if st.button("🔄 Check Open Reading Frames", type='primary', width='stretch'):
             orf_check()
+
+    with tab8:
+        st.write('### NUMT Filter')
+        st.caption('Removes putative NUMTs (nuclear copies of mitochondrial genes) and sequencing artefacts from protein-coding markers (e.g. COI). '
+                   'Criteria as in [metaMATE](https://github.com/tjcreedy/metamate) (Andújar et al. 2021). A new table is created.')
+        col1, col2, col3 = st.columns(3)
+        with col1:
+            st.checkbox('Stop codons', value=True, key='numt_use_stop', help='Remove sequences without any reading frame free of stop codons.')
+            st.selectbox('Genetic Code:', options=list(genetic_codes.keys()), index=list(genetic_codes.keys()).index('Invertebrate Mitochondrial'), key='numt_codon_table')
+        with col2:
+            st.checkbox('Length (frameshift)', value=True, key='numt_use_length',
+                        help='Remove sequences whose length differs from the expected length by a number that is not a multiple of 3 (insertion/deletion -> frameshift).')
+            lengths = st.session_state['df_taxon_table']['Seq'].astype(str).str.len()
+            st.number_input('Expected length (bp):', min_value=1, value=int(lengths.mode().iloc[0]) if len(lengths) > 0 else 313, key='numt_expected_length',
+                            help='Default: the most common sequence length of your table.')
+        with col3:
+            st.checkbox('Abundance', value=False, key='numt_use_abundance',
+                        help='Remove sequences with less reads than X% of the most abundant sequence of the same taxon (NUMTs are usually much rarer than the real mtDNA). Careful: rare real haplotypes are removed, too.')
+            st.selectbox('Taxon level:', options=st.session_state['taxa_cols'], index=len(st.session_state['taxa_cols']) - 1, key='numt_abundance_level')
+            st.number_input('Min. abundance (% of the most abundant):', min_value=0.0, max_value=100.0, value=5.0, key='numt_abundance_threshold')
+        st.checkbox('Never remove sequences with a (near) perfect reference match', value=False, key='numt_use_reference',
+                    help='Sequences with a similarity >= this value (column "Similarity") are kept in any case.')
+        st.number_input('Similarity (%):', min_value=80.0, max_value=100.0, value=100.0, key='numt_reference_similarity')
+        if st.button("🔄 Remove Putative NUMTs", type='primary', width='stretch'):
+            numt_filter()
 
 ########################################################################################################################
 # Traits
@@ -7100,7 +8274,28 @@ def page_beta_diversity():
     if not table_loaded():
         return
 
-    tab1, tab2, tab3, tab4, tab5 = st.tabs(['Beta Diversity Matrix', 'PCoA', 'NMDS', 'Nestedness & Turnover', 'RDA'])
+    tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(['Beta Diversity Matrix', 'PCoA', 'NMDS', 'Nestedness & Turnover', 'RDA', 'Co-occurrence Network'])
+
+    with tab6:
+        st.write('### Co-occurrence Network')
+        st.caption('Nodes = taxa, edges = taxa that occur in the same samples (line width = number of shared samples). '
+                   'Edges below the threshold are removed, taxa without edges are hidden. Frequently co-occurring taxa are placed close together.')
+        col1, col2, col3 = st.columns(3)
+        with col1:
+            st.selectbox('Select Taxonomic Level:', options=st.session_state['taxa_cols2'], index=len(st.session_state['taxa_cols2']) - 2, key='cooc_level')
+            st.number_input('Max. number of taxa (most abundant):', min_value=2, max_value=500, value=50, key='cooc_max_taxa')
+        with col2:
+            st.selectbox('Node Color (Metadata):', options=['None'] + available_metadata, key='cooc_color',
+                         help='Each node is a pie chart: share of the reads of the taxon per metadata group.')
+            st.selectbox('Node Size:', options=['Rel. Reads', 'Haplotypes'], key='cooc_size',
+                         help=f'Rel. Reads: share of all reads. Haplotypes: number of {TTT_hash} per taxon.')
+        with col3:
+            st.number_input('Edge threshold (min. shared samples):', min_value=1, value=2, key='cooc_threshold')
+            st.selectbox('Node Labels:', options=['Show', 'Hide'], key='cooc_labels')
+            st.selectbox('Network Style:', options=['Interactive (pyvis)', 'Static (PDF)'], key='cooc_style',
+                         help='Interactive: drag and zoom, saved as html. Static: Plotly figure, saved as pdf and html (e.g. for publications).')
+        if st.button('🔄 Calculate Co-occurrence Network', type='primary', width='stretch'):
+            cooccurrence_network()
 
     with tab1:
         st.write('### Beta Diversity Matrix')
@@ -7230,14 +8425,35 @@ def page_beta_diversity():
 # Sample Comparison
 def page_sample_comparison():
     st.title('🧪 Sample Comparison')
-    st.markdown("Compare your samples based on metadata categories: Venn diagrams (2–3 groups) and UpSet charts (any number of groups) show shared and unique taxa.")
+    st.markdown("Compare your samples based on metadata categories: Venn diagrams (2–3 groups) and UpSet charts (any number of groups) show shared and unique taxa. "
+                "Or compare the active table with other Taxon Tables.")
     if not table_loaded():
         return
-    if available_metadata == []:
-        st.info('Please add a metadata column to your Metadata Table first.')
-        return
 
-    tab1, tab2 = st.tabs(['Venn Diagram', 'UpSet Chart'])
+    tab1, tab2, tab3 = st.tabs(['Venn Diagram', 'UpSet Chart', 'Table Comparison'])
+
+    with tab3:
+        st.write('### Table Comparison')
+        st.caption('Compare the active table with 1 or 2 other Taxon Tables of this project (e.g. different markers, runs or filter steps): '
+                   'basic information (samples, ESVs, reads, number of taxa) and a Venn diagram of the shared taxa.')
+        tables_folder = st.session_state['active_project_path'] / 'TaXon_tables'
+        table_files = sorted([i.name for i in tables_folder.glob('*') if i.suffix in ['.xlsx', '.h5'] and not i.name.startswith('~$')
+                              and i.name != st.session_state['table_display_name'].name])
+        col1, col2, col3 = st.columns(3)
+        with col1:
+            st.multiselect('Tables to compare with the active table (1-2):', options=table_files, max_selections=2, key='tablecomp_tables')
+        with col2:
+            st.selectbox('Select taxonomic level:', options=st.session_state['taxa_cols2'], index=len(st.session_state['taxa_cols2'])-2, key='tablecomp_level')
+        with col3:
+            st.selectbox('Weighted Circle Sizes:', options=['Weighted', 'Non-weighted'], key='tablecomp_weighted')
+        if st.button('🔄 Compare Tables', type='primary', width='stretch'):
+            table_comparison()
+
+    if available_metadata == []:
+        for tab in [tab1, tab2]:
+            with tab:
+                st.info('Please add a metadata column to your Metadata Table first.')
+        return
 
     with tab1:
         st.write('### Venn Diagram')
@@ -7284,7 +8500,77 @@ def page_population_dynamics():
     if not table_loaded():
         return
 
-    tab1, tab2, tab3 = st.tabs(['Haplotype Distribution', 'Phylogenetic Tree', 'Haplotype Network'])
+    tab1, tab2, tab3, tab4 = st.tabs(['Haplotype Distribution', 'Haplotype Diversity', 'Phylogenetic Tree', 'Haplotype Network'])
+
+    with tab2:
+        st.write('### Haplotype Diversity')
+        st.markdown(f'How diverse are the haplotypes ({TTT_hash}) of each taxon at each site? Not only **how many** haplotypes are found, '
+                    'but also **how common** they are (based on the read proportions).')
+
+        with st.expander('ℹ️ What do the measures mean?'):
+            st.markdown(HAPDIV_HELP)
+
+        # Settings used by all plots of this tab
+        with st.container(border=True):
+            st.write('**Settings (used by all plots below)**')
+            col1, col2, col3 = st.columns(3)
+            with col1:
+                st.selectbox(label='Taxonomic Level:', options=st.session_state['taxa_cols'], index=len(st.session_state['taxa_cols']) - 1, key='hapdiv_level')
+            with col2:
+                st.selectbox(label='Sites:', options=['Samples'] + available_metadata, key='hapdiv_site',
+                             help='Single samples or a metadata category (e.g. Site, River km) - the reads of all samples of a site are summed. '
+                                  'Samples without a value are excluded.')
+                st.selectbox(label='Site Order:', options=['Metadata Table order', 'Alphabetical / numerical'], key='hapdiv_site_order',
+                             help='Order of the sites in the plots, e.g. "Alphabetical / numerical" for river km.')
+            with col3:
+                st.number_input(label='Min. reads per taxon and site:', min_value=1, value=100, key='hapdiv_min_reads',
+                                help='Taxa with fewer reads at a site are not used there (frequencies based on few reads are unreliable).')
+                st.number_input(label='Min. haplotype frequency (%):', min_value=0.0, max_value=50.0, value=1.0, key='hapdiv_min_frequency',
+                                help='Rarer haplotypes are ignored at a site (e.g. sequencing errors). The other frequencies are re-scaled to 100%.')
+
+        hapdiv_level = st.session_state['hapdiv_level']
+        esvs = st.session_state['df_taxon_table'][st.session_state['df_taxon_table'][hapdiv_level] != ''][hapdiv_level].value_counts()
+        polymorphic_taxa = [i for i in esvs.index if esvs[i] > 1] # taxa with more than one haplotype
+
+        sub1, sub2, sub3, sub4 = st.tabs(['🟦 Heatmap', '📊 Haplotype Frequencies', '📈 Diversity Profile', '⚖️ Richness vs. Effective Number'])
+
+        with sub1:
+            st.caption('One measure for all taxa (rows) and sites (columns), plus a table and Excel file with all measures.')
+            col1, col2, col3 = st.columns(3)
+            with col1:
+                st.selectbox(label='Measure:', options=list(HAPDIV_METRICS.keys()), key='hapdiv_metric')
+                st.selectbox(label='Color Scale:', options=['Blues', 'Viridis', 'Cividis', 'YlGnBu', 'Plasma', 'Greys'], key='hapdiv_colorscale')
+            with col2:
+                st.checkbox('Show values', value=True, key='hapdiv_values')
+                st.checkbox('Colors relative to each taxon (row)', value=True, key='hapdiv_row_scale',
+                            help='The highest value of each taxon is dark - shows where a taxon is most diverse. Off: one color scale for all taxa.')
+            with col3:
+                st.checkbox('Row for all taxa together', value=True, key='hapdiv_community',
+                            help='All haplotypes of all taxa together (e.g. the fish community), shown as the first row.')
+                st.checkbox('Spearman rho per taxon', value=False, key='hapdiv_spearman',
+                            help='Correlation between the measure and the site order (e.g. river km) - shown next to the taxon names (bold = p < 0.05).')
+            if st.button('🔄 Calculate Haplotype Diversity', type='primary', width='stretch'):
+                haplotype_diversity()
+
+        with sub2:
+            st.caption('Frequencies of the haplotypes of one taxon at each site (stacked bars, 100% per site) - shows what is behind a value of the heatmap.')
+            st.selectbox(label='Taxon (with more than one haplotype):', options=polymorphic_taxa, key='hapdiv_taxon')
+            if st.button('📊 Plot Haplotype Frequencies', type='primary', width='stretch') and st.session_state.get('hapdiv_taxon') is not None:
+                haplotype_frequency_plot()
+
+        with sub3:
+            st.caption('Effective number of haplotypes from q=0 (richness) to q=3, one line per site. '
+                       'Flat line = equally common haplotypes, steep drop = one dominant haplotype and many rare ones.')
+            st.selectbox(label='Taxon:', options=['All taxa'] + polymorphic_taxa, key='hill_taxon')
+            if st.button('📈 Plot Diversity Profile', type='primary', width='stretch'):
+                hill_profile_plot()
+
+        with sub4:
+            st.caption('Haplotype richness (q=0) vs. effective number of haplotypes for all taxa and sites, with the 1:1 line and Spearman rho '
+                       '(all taxa and sites / only those with at least 2 haplotypes). Points below the line: richness overestimates the diversity.')
+            st.selectbox(label='Compare Richness With:', options=[2, 1], format_func=lambda q: f'Effective number of haplotypes (q={q})', key='hill_q')
+            if st.button('⚖️ Plot Richness vs. Effective Number', type='primary', width='stretch'):
+                hill_richness_comparison()
 
     with tab1:
         st.write('### Haplotype Distribution Plot')
@@ -7334,7 +8620,7 @@ def page_population_dynamics():
         st.session_state['phylo_label'] = label
         st.session_state['phylo_id_length'] = id_length
 
-    with tab2:
+    with tab3:
         st.write('### Phylogenetic Tree')
         st.caption('Taxon Table → FASTA → alignment → tree. Maximum Likelihood: MAFFT alignment → IQ-TREE (best model + bootstraps). '
                    'Neighbor-Joining: distance tree, works without extra software. Installation: conda install -c bioconda mafft iqtree')
@@ -7356,7 +8642,7 @@ def page_population_dynamics():
             st.session_state['phylo_alignment'] = st.session_state['phylo_alignment_tree']
             phylogenetic_tree()
 
-    with tab3:
+    with tab4:
         st.write('### Haplotype Network')
         st.caption('Minimum spanning network: all haplotypes (sequences) are connected with the smallest number of mutations. '
                    'Node size = reads or number of samples, numbers on the lines = mutations.')
@@ -7364,10 +8650,21 @@ def page_population_dynamics():
         col1, col2, col3 = st.columns(3)
         with col1:
             st.selectbox(label='Node Size:', options=['Reads', 'Number of samples'], key='phylo_node_size')
-        with col2:
-            st.selectbox(label='Node Color:', options=['None'] + st.session_state['taxa_cols'], index=len(st.session_state['taxa_cols']), key='phylo_color')
             st.selectbox(label='Node Labels:', options=['Hide', 'Show'], key='phylo_network_labels')
+        with col2:
+            phylo_color_by = st.selectbox(label='Color Haplotypes By:', options=['Taxon', 'Metadata', 'None'], key='phylo_color_by',
+                                          help='Metadata: each haplotype is shown as a pie chart (share of reads or samples per group).')
+            if phylo_color_by == 'Taxon':
+                st.selectbox(label='Taxonomic Level:', options=st.session_state['taxa_cols'], index=len(st.session_state['taxa_cols']) - 1, key='phylo_color')
+            elif phylo_color_by == 'Metadata':
+                if available_metadata == []:
+                    st.info('Your Metadata Table has no metadata columns.')
+                st.selectbox(label='Metadata Category:', options=available_metadata, key='phylo_color')
+            else:
+                st.session_state['phylo_color'] = 'None'
         with col3:
+            st.selectbox(label='Separate Networks Per:', options=['None'] + st.session_state['taxa_cols'], key='phylo_split',
+                         help='One network per taxon (e.g. per species) - taxa with only one haplotype are skipped.')
             st.selectbox(label='Alignment:', options=['MAFFT', 'Pairwise (Biopython)'], key='phylo_alignment_network')
         if st.button("🔄 Calculate Haplotype Network", type='primary', width='stretch'):
             st.session_state['phylo_alignment'] = st.session_state['phylo_alignment_network']
@@ -7382,7 +8679,38 @@ def page_time_series():
     if not table_loaded():
         return
 
-    tab1, tab2 = st.tabs(['Richness Over Time', 'Animated Timeline'])
+    tab1, tab2, tab3 = st.tabs(['Richness Over Time', 'Animated Timeline', 'Time Series Plot'])
+
+    with tab3:
+        st.write('### Time Series Plot')
+        st.caption('One value per sample (e.g. richness or rel. reads of selected taxa) plotted over time (e.g. Year), colored by a sample group (e.g. Site). '
+                   'Samples without a time point or group are excluded.')
+        if available_metadata == []:
+            st.info('Please add a time column (e.g. "Year") to your Metadata Table first.')
+        else:
+            col1, col2, col3 = st.columns(3)
+            with col1:
+                tsp_x = st.selectbox(label='Time (X-Axis):', options=available_metadata, key='tsp_x')
+                st.selectbox(label='X-Axis Order:', options=['Alphabetical / numerical', 'Months (Jan-Dec)', 'Metadata Table order'], key='tsp_order',
+                             help='"Months" understands month names, abbreviations (Jan, Feb, ...) and numbers 1-12.')
+                st.selectbox(label='Sample Group (Color + Legend):', options=['None'] + [i for i in available_metadata if i != tsp_x], key='tsp_group')
+            with col2:
+                tsp_measure = st.selectbox(label='Y-Axis (Value per Sample):', key='tsp_measure',
+                                           options=['Richness', 'Shannon diversity', 'Rel. reads of selected taxa (%)', 'Reads of selected taxa', f'{TTT_hash} of selected taxa', 'Metadata column'])
+                if tsp_measure == 'Metadata column':
+                    st.selectbox(label='Metadata Column (Numbers):', options=[i for i in available_metadata if i != tsp_x], key='tsp_metadata_value')
+                else:
+                    tsp_taxon = st.selectbox(label='Select Taxonomic Level:', options=st.session_state['taxa_cols2'], index=len(st.session_state['taxa_cols2']) - 2, key='tsp_taxon')
+                    if 'selected taxa' in tsp_measure:
+                        available_taxa = sorted([i for i in st.session_state['df_taxon_table'][tsp_taxon].unique() if i != ''], key=str)
+                        st.session_state['tsp_selected_taxa'] = st.multiselect(label='Select Taxa (summed):', options=available_taxa, key=f'tsp_taxa_{tsp_taxon}')
+                st.text_input(label='Title (optional):', value='', key='tsp_title')
+            with col3:
+                st.selectbox(label='Display Mode:', options=['Lines + mean', 'Scatter (all samples)', 'Box', 'Violin', 'Bar (mean)'], key='tsp_display')
+                st.selectbox(label='Error Bars (Lines/Bar):', options=['Standard deviation', 'Standard error', 'None'], key='tsp_error')
+                st.checkbox('Show single samples', value=True, key='tsp_points')
+            if st.button('🔄 Plot Time Series', type='primary', width='stretch'):
+                time_series_plot()
 
     with tab1:
         st.write('### Richness Over Time')
